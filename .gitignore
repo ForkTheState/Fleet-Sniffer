@@ -1,0 +1,9 @@
+build/
+sdkconfig
+sdkconfig.old
+*.swp
+env/
+*.html
+map/*.txt
+__pycache__/
+*.pyc
