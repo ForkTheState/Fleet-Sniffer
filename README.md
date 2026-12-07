@@ -96,8 +96,48 @@ pip install -r requirements.txt
 python map_generator.py demo_log.txt
 ```
 
+Hardware Models & PCB Files
+---------------------------
+
+The `models/` directory contains custom PCB fabrication files and 3D-printable enclosure designs (`.stl` and `.step` formats) along with reference photos and renders.
+
+For parts lists and step-by-step build instructions for all three hardware builds (Custom PCB, Prototype Board, and Minimal Case), see [ASSEMBLY.md](ASSEMBLY.md).
+
+> **Note:** Files labeled `Complete (DO NOT PRINT)` are assembled reference models only; print the separate `Base` and `Top` parts instead.
+
+### Custom PCB (`models/pcb/` & `models/custom_pcb/`)
+
+Custom PCB build featuring a beeper and switch with a 3D-printed enclosure.
+
+*   **PCB Files (`models/pcb/`):**
+    *   Gerbers: [ForkTheState Fleet Sniffer V1.0-Gerber.zip](models/pcb/ForkTheState%20Fleet%20Sniffer%20V1.0-Gerber.zip)
+    *   Schematic: [ForkTheState_Fleet_Sniffer_V1.0.pdf](models/pcb/ForkTheState_Fleet_Sniffer_V1.0.pdf)
+*   **3D Models (`models/custom_pcb/`):**
+    *   STL: [Custom PCB Base.stl](models/custom_pcb/stl/Custom%20PCB%20Base.stl), [Custom PCB Top.stl](models/custom_pcb/stl/Custom%20PCB%20Top.stl), [Custom PCB Complete (DO NOT PRINT).stl](models/custom_pcb/stl/Custom%20PCB%20Complete%20%28DO%20NOT%20PRINT%29.stl)
+    *   STEP: [Custom PCB Base.step](models/custom_pcb/step/Custom%20PCB%20Base.step), [Custom PCB Top.step](models/custom_pcb/step/Custom%20PCB%20Top.step), [Custom PCB Complete (DO NOT PRINT).step](models/custom_pcb/step/Custom%20PCB%20Complete%20%28DO%20NOT%20PRINT%29.step)
+*   **Images (`models/custom_pcb/images/`):**
+    *   [Render.png](models/custom_pcb/images/Render.png), [Parts.jpg](models/custom_pcb/images/Parts.jpg), [Complete PCB.jpg](models/custom_pcb/images/Complete%20PCB.jpg), [3D printed case.jpg](models/custom_pcb/images/3D%20printed%20case.jpg)
+
+### Prototype Board (`models/prototype_board/`)
+
+Full prototype-board-based build using an ElectroCookie Mini PCB Prototype Board, supporting a Seeed XIAO L76K GPS board, OLED or beeper switch, and a 3D-printed case.
+
+*   **3D Models (`models/prototype_board/`):**
+    *   STL: [Prototype Board Base.stl](models/prototype_board/stl/Prototype%20Board%20Base.stl), [Prototype Board Top.stl](models/prototype_board/stl/Prototype%20Board%20Top.stl), [Prototype Board Complete (DO NOT PRINT).stl](models/prototype_board/stl/Prototype%20Board%20Complete%20%28DO%20NOT%20PRINT%29.stl)
+    *   STEP: [Prototype Board Base.step](models/prototype_board/step/Prototype%20Board%20Base.step), [Prototype Board Top.step](models/prototype_board/step/Prototype%20Board%20Top.step), [Prototype Board Complete (DO NOT PRINT).step](models/prototype_board/step/Prototype%20Board%20Complete%20%28DO%20NOT%20PRINT%29.step)
+*   **Images (`models/prototype_board/images/`):**
+    *   [Render.png](models/prototype_board/images/Render.png), [Top.jpg](models/prototype_board/images/Top.jpg), [Bottom.jpg](models/prototype_board/images/Bottom.jpg), [Top with OLED.jpg](models/prototype_board/images/Top%20with%20OLED.jpg), [Top with switch.jpg](models/prototype_board/images/Top%20with%20switch.jpg)
+
+### Minimal Case (`models/minimal_case/`)
+
+Compact enclosure designed to protect the device and antenna from snags.
+
+*   **3D Models (`models/minimal_case/`):**
+    *   STL: [Minimal Case Base.stl](models/minimal_case/stl/Minimal%20Case%20Base.stl), [Minimal Case Top.stl](models/minimal_case/stl/Minimal%20Case%20Top.stl)
+    *   STEP: [Minimal Case Base.step](models/minimal_case/step/Minimal%20Case%20Base.step), [Minimal Case Top.step](models/minimal_case/step/Minimal%20Case%20Top.step)
+*   **Images (`models/minimal_case/images/`):**
+    *   [Render.png](models/minimal_case/images/Render.png)
+
 TODOs
 ------------------
-- Upload board files
 - Update parts list
-- Upload 3d models.
