@@ -7,8 +7,7 @@ This guide covers materials and assembly for the three hardware enclosure/PCB op
 
 ---
 
-1. Custom PCB Build
--------------------
+## Custom PCB Build
 
 A compact build using the custom `ForkTheState Fleet Sniffer V1.0` PCB with an onboard buzzer and DIP switch to mute/enable audio alerts.
 
@@ -32,8 +31,7 @@ A compact build using the custom `ForkTheState Fleet Sniffer V1.0` PCB with an o
 
 ---
 
-2. Prototype Board Build
-------------------------
+## Prototype Board Build
 
 A full prototype-board-based build using an ElectroCookie Mini PCB Prototype Board, Seeed Studio XIAO L76K GPS module, and a 3V active buzzer (with optional OLED/switch configurations).
 
@@ -59,8 +57,7 @@ A full prototype-board-based build using an ElectroCookie Mini PCB Prototype Boa
 
 ---
 
-3. Minimal Case Build
----------------------
+## Minimal Case Build
 
 A minimal enclosure designed solely to protect the XIAO board and external antenna from snags.
 

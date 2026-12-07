@@ -137,7 +137,3 @@ Compact enclosure designed to protect the device and antenna from snags.
     *   STEP: [Minimal Case Base.step](models/minimal_case/step/Minimal%20Case%20Base.step), [Minimal Case Top.step](models/minimal_case/step/Minimal%20Case%20Top.step)
 *   **Images (`models/minimal_case/images/`):**
     *   [Render.png](models/minimal_case/images/Render.png)
-
-TODOs
-------------------
-- Update parts list
