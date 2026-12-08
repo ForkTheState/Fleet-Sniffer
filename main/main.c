@@ -1734,7 +1734,14 @@ static void start_provisioning_mode(void) {
 
     esp_wifi_set_promiscuous(false);
     esp_wifi_stop();
+    ESP_LOGD(PROV_TAG, "Wi-Fi scanning shut down");
+
     ble_gap_disc_cancel();
+    if (nimble_port_stop() == 0) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        nimble_port_deinit();
+    }
+    ESP_LOGD(PROV_TAG, "Bluetooth scanning shut down");
 
     if (s_ap_netif == NULL) {
         s_ap_netif = esp_netif_create_default_wifi_ap();
