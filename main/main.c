@@ -26,10 +26,25 @@
 #include "host/ble_hs.h"
 #include "host/util/util.h"
 
-// SPIFFS
-#include "esp_spiffs.h"
+// LittleFS
+#include "esp_littlefs.h"
+#include <unistd.h>
 #include <sys/time.h>
 #include <sys/stat.h>
+
+// Provisioning Web Server
+#include "esp_http_server.h"
+#include "esp_rom_crc.h"
+#include "provision_html.h"
+
+#define STORAGE_BASE_PATH "/littlefs"
+#define TARGETS_LOG_PATH  "/littlefs/targets.txt"
+#define DEFS_FILE_PATH    "/littlefs/defs.txt"
+#define DEFS_TMP_PATH     "/littlefs/defs.tmp"
+
+#define PROVISION_AP_SSID     "FleetSniffer"
+#define PROVISION_AP_PASS     "FleetSniffer"
+#define PROVISION_TIMEOUT_MS  60000
 
 // Screen
 #include "driver/i2c.h"
@@ -59,6 +74,7 @@ static char oled_line3[38] = "";
     #define RX_PIN 12 // D7
     #define I2C_MASTER_SDA_IO 23 // D4
     #define I2C_MASTER_SCL_IO 24 // D5
+    #define BOOT_BTN_PIN 28
 #endif
 
 #ifdef CONFIG_IDF_TARGET_ESP32C6
@@ -70,6 +86,7 @@ static char oled_line3[38] = "";
     #define RF_ANT_SEL_PIN 14  // External Antenna Select
     #define I2C_MASTER_SDA_IO 22 // D4
     #define I2C_MASTER_SCL_IO 23 // D5
+    #define BOOT_BTN_PIN 9
 #endif
 
 #ifdef CONFIG_IDF_TARGET_ESP32S3
@@ -79,11 +96,17 @@ static char oled_line3[38] = "";
     #define RX_PIN 44 // D7
     #define I2C_MASTER_SDA_IO 5 // D4
     #define I2C_MASTER_SCL_IO 6 // D5
+    #define BOOT_BTN_PIN 0
 #endif
 
 #define MAX_DEVICES 512
 
 #define MEM_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+
+#define MAX_TARGET_SSIDS     64
+#define MAX_TARGET_BLE_NAMES 32
+#define MAX_TARGET_OUIS      48
+#define MAX_IGNORE_NAMES     96
 
 // --- ALERT TARGETS ---
 typedef struct {
@@ -91,81 +114,79 @@ typedef struct {
     const char *description;
 } target_oui_t;
 
-static DRAM_ATTR const char *target_ble_names[] = {
+typedef struct {
+    uint8_t oui[3];
+    char description[33];
+} runtime_oui_t;
+
+static const char *const default_target_ble_names[] = {
     "AXON"
 };
 
-static DRAM_ATTR const char *target_ssids[] = {
-//    ".", // Test SSID
-    "EMS", //
-    "Axon", //
+static const char *const default_target_ssids[] = {
+    "EMS",
+    "Axon"
 };
 
-static DRAM_ATTR const target_oui_t target_ouis[] = {
-    { {0x00, 0x25, 0xDF}, "AXON Enterprise" }, // Axon Enterprise. Probably only cops.
-    { {0xD4, 0x2D, 0xC5}, "i-Pro" }, // I-PRO Body Cameras
-    { {0x00, 0x23, 0xBD}, "Digital Ally" }, // Digital Ally. Body Cameras
-    { {0x00, 0x14, 0x3E}, "AirLink" }, //
-    { {0x28, 0xA3, 0x31}, "Sierra Wireless" }, //
-    { {0x00, 0x30, 0x44}, "CradlePoint" }, //
-    { {0x00, 0xE0, 0x1C}, "CradlePoint" }, //
-    { {0xE8, 0x4E, 0x06}, "EDUP" }, //
-    { {0x18, 0xee, 0x86}, "Inseego Wireless" }, //
-    { {0x00, 0x1D, 0x96}, "WatchGuard Video" }, // Motorola in car cameras
-    { {0x00, 0x04, 0x7d}, "Motorola Solutions" }, // Motorola in car cameras
-    { {0x00, 0x18, 0x85}, "Motorola Solutions" }, // Motorola in car cameras
-    { {0x00, 0x1f, 0x92}, "Motorola Solutions" }, // Motorola in car cameras
-    { {0x4c, 0xcc, 0x34}, "Motorola Solutions" }, // Motorola in car cameras
+static const target_oui_t default_target_ouis[] = {
+    { {0x00, 0x25, 0xDF}, "AXON Enterprise" },
+    { {0x00, 0x23, 0xBD}, "Digital Ally" },
+    { {0x00, 0x30, 0x44}, "CradlePoint" },
+    { {0x00, 0xE0, 0x1C}, "CradlePoint" },
+    { {0x00, 0x1D, 0x96}, "WatchGuard Video" }
 };
 
 // Mostly SSIDs but could also be bluetooth names.
-static DRAM_ATTR const char *ignore_names[] = {
-    "H2H", // FP protection. Stops common EMS false positive
-    "problems", // FP protection. Stops common EMS false positive
-    "systems", // FP protection. Stops common EMS false positive
-    "not in use", // Mostly Raleigh Buses
-    "Public WiFi", // FP. Public WiFi probably isn't a hit...
-    "Public-WiFi", // FP. Public WiFi probably isn't a hit...
-    "Bus", // FP.
-    "GoRaleigh", // Raleigh buses... "Bus-GoRaleigh"
-    "GoTriangle", // Triangle buses... "dddd-GoTriangle"
-    "CTFCU", // Local business: "Carolinas Telco Federal Credit Union"
-    "dewlanE", // Duke Energy?
-    "ALLSystemsGo", // FP.
-    "RAI-SIGNAGE", // FP. CradlePoint
-    "IKE Free Wifi", // FP. Raleigh Interactive Kiosks. Cradlepoint
-    "AMRED", // FP. American Red Cross. Cradlepoint
-    "LFwireless", // FP. Life Fitness default SSID. EDUP.
-    "WHUIS", // FP. Waffle House?
-    "CO WiFi", // FP. Cookout WiFi
-    "CO WiFi 5G", // FP. Cookout WiFi
-    "ecoATM", // FP.
-    "PrePass", // FP.
-    "SaleemsFamily", // FP.
-    "SprinterWiFi", // FP.
-    "IncidentClear", // FP.
-    "H&R Block", // FP.
-    "Health Team", // FP.
-    "Tunnel Hill", // FP.
-    "PureTech", // FP.
-    "NiFleet", // FP.
-    "Penske", // FP.
-    "Tesla", // FP.
-    "Drivewyze", // FP.
-    "CIS-RX", // FP.
-    "GoEnergy", // FP.
-    "AVIT", // FP.
-    "JimmyJohns", // FP.
-    "Transit", // FP.
-    "Rivian", // FP.
-    "Clemson", // FP.
-    "MeterTech" // FP.
+static const char *const default_ignore_names[] = {
+    "H2H",
+    "problems",
+    "systems",
+    "not in use",
+    "Public WiFi",
+    "Public-WiFi",
+    "Bus",
+    "CTFCU",
+    "dewlanE",
+    "ALLSystemsGo",
+    "RAI-SIGNAGE",
+    "IKE Free Wifi",
+    "AMRED",
+    "LFwireless",
+    "WHUIS",
+    "WHMICROS",
+    "CO WiFi",
+    "CO WiFi 5G",
+    "ecoATM",
+    "PrePass",
+    "SaleemsFamily",
+    "SprinterWiFi",
+    "IncidentClear",
+    "H&R Block",
+    "Health Team",
+    "Tunnel Hill",
+    "PureTech",
+    "NiFleet",
+    "Penske",
+    "Tesla",
+    "Drivewyze",
+    "CIS-RX",
+    "GoEnergy",
+    "AVIT",
+    "JimmyJohns",
+    "Transit",
+    "Rivian",
+    "MeterTech"
 };
 
-const int num_target_ssids = sizeof(target_ssids) / sizeof(target_ssids[0]);
-const int num_target_ble_names = sizeof(target_ble_names) / sizeof(target_ble_names[0]);
-const int num_target_ouis = sizeof(target_ouis) / sizeof(target_ouis[0]);
-const int num_ignore_names = sizeof(ignore_names) / sizeof(ignore_names[0]);
+static DRAM_ATTR char target_ssids[MAX_TARGET_SSIDS][33];
+static DRAM_ATTR char target_ble_names[MAX_TARGET_BLE_NAMES][33];
+static DRAM_ATTR runtime_oui_t target_ouis[MAX_TARGET_OUIS];
+static DRAM_ATTR char ignore_names[MAX_IGNORE_NAMES][33];
+
+static int num_target_ssids = 0;
+static int num_target_ble_names = 0;
+static int num_target_ouis = 0;
+static int num_ignore_names = 0;
 
 typedef struct {
     const char *raw;
@@ -174,11 +195,11 @@ typedef struct {
 } fast_pattern_t;
 
 static DRAM_ATTR uint8_t tolower_lut[256];
-static DRAM_ATTR fast_pattern_t target_ssid_pats[sizeof(target_ssids) / sizeof(target_ssids[0])];
-static DRAM_ATTR fast_pattern_t target_ble_pats[sizeof(target_ble_names) / sizeof(target_ble_names[0])];
-static DRAM_ATTR fast_pattern_t ignore_pats[sizeof(ignore_names) / sizeof(ignore_names[0])];
+static DRAM_ATTR fast_pattern_t target_ssid_pats[MAX_TARGET_SSIDS];
+static DRAM_ATTR fast_pattern_t target_ble_pats[MAX_TARGET_BLE_NAMES];
+static DRAM_ATTR fast_pattern_t ignore_pats[MAX_IGNORE_NAMES];
 
-static void init_pattern_array(const char *const *src, fast_pattern_t *dst, int count) {
+static void init_pattern_array(const char src[][33], fast_pattern_t *dst, int count) {
     for (int i = 0; i < count; i++) {
         size_t len = strlen(src[i]);
         if (len > 255) len = 255;
@@ -215,16 +236,20 @@ static inline bool IRAM_ATTR fast_contains_ci(const char *haystack, int hlen, co
     return false;
 }
 
+static inline bool IRAM_ATTR is_vmac_capable_oui(const uint8_t *oui) {
+    return (oui[0] == 0x00 && oui[1] == 0x30 && oui[2] == 0x44) || // CradlePoint
+           (oui[0] == 0x00 && oui[1] == 0xE0 && oui[2] == 0x1C) || // CradlePoint
+           (oui[0] == 0x28 && oui[1] == 0xA3 && oui[2] == 0x31) || // Sierra Wireless
+           (oui[0] == 0x00 && oui[1] == 0x14 && oui[2] == 0x3E);   // AirLink
+}
+
 static inline bool IRAM_ATTR is_target_mac(const uint8_t *mac) {
-    if ((mac[1] == 0x30 && mac[2] == 0x44 && (mac[0] == 0x00 || (mac[0] & 0x02))) || // Cradlepoint Base
-        (mac[1] == 0xE0 && mac[2] == 0x1C && (mac[0] == 0x00 || (mac[0] & 0x02))) || // Cradlepoint Base 2
-        (mac[1] == 0xA3 && mac[2] == 0x31 && (mac[0] == 0x28 || (mac[0] & 0x02))) || // Sierra Wireless Base
-        (mac[1] == 0x14 && mac[2] == 0x3E && (mac[0] == 0x00 || (mac[0] & 0x02)))) { // Airlink Base
-        return true;
-    }
     for (int i = 0; i < num_target_ouis; i++) {
         const uint8_t *oui = target_ouis[i].oui;
         if (mac[0] == oui[0] && mac[1] == oui[1] && mac[2] == oui[2]) {
+            return true;
+        }
+        if ((mac[0] & 0x02) && is_vmac_capable_oui(oui) && mac[1] == oui[1] && mac[2] == oui[2]) {
             return true;
         }
     }
@@ -232,16 +257,19 @@ static inline bool IRAM_ATTR is_target_mac(const uint8_t *mac) {
 }
 
 static const char *get_mac_vendor(const uint8_t *mac, const char *fallback) {
-    if ((mac[1] == 0x30 && mac[2] == 0x44) || (mac[1] == 0xE0 && mac[2] == 0x1C)) {
-        return "CradlePoint vMAC";
-    } else if (mac[1] == 0xA3 && mac[2] == 0x31) {
-        return "Sierra W vMAC";
-    } else if (mac[1] == 0x14 && mac[2] == 0x3E) {
-        return "AirLink vMAC";
-    }
     for (int j = 0; j < num_target_ouis; j++) {
         if (memcmp(mac, target_ouis[j].oui, 3) == 0) {
             return target_ouis[j].description;
+        }
+    }
+    if (mac[0] & 0x02) {
+        for (int j = 0; j < num_target_ouis; j++) {
+            const uint8_t *oui = target_ouis[j].oui;
+            if (is_vmac_capable_oui(oui) && mac[1] == oui[1] && mac[2] == oui[2]) {
+                if (oui[1] == 0x30 || oui[1] == 0xE0) return "CradlePoint vMAC";
+                if (oui[1] == 0xA3) return "Sierra W vMAC";
+                if (oui[1] == 0x14) return "AirLink vMAC";
+            }
         }
     }
     return fallback;
@@ -258,7 +286,7 @@ static volatile bool gps_hardware_detected = false;
 
 static SemaphoreHandle_t data_mutex = NULL;
 static SemaphoreHandle_t gps_mutex = NULL;
-static SemaphoreHandle_t spiffs_mutex = NULL;
+static SemaphoreHandle_t fs_mutex = NULL;
 static QueueHandle_t log_queue = NULL;
 
 // ---------------------
@@ -505,10 +533,10 @@ static volatile int latest_target_idx = 0;
 static volatile bool has_unlogged_targets = false;
 
 void print_text_log_to_console() {
-    if (spiffs_mutex) xSemaphoreTake(spiffs_mutex, portMAX_DELAY);
-    FILE* f = fopen("/spiffs/targets.txt", "r");
+    if (fs_mutex) xSemaphoreTake(fs_mutex, portMAX_DELAY);
+    FILE* f = fopen(TARGETS_LOG_PATH, "r");
     if (f == NULL) {
-        if (spiffs_mutex) xSemaphoreGive(spiffs_mutex);
+        if (fs_mutex) xSemaphoreGive(fs_mutex);
         printf("--- No Target Log Found ---\n");
         return;
     }
@@ -522,7 +550,7 @@ void print_text_log_to_console() {
     }
     printf("---------------------\n\n");
     fclose(f);
-    if (spiffs_mutex) xSemaphoreGive(spiffs_mutex);
+    if (fs_mutex) xSemaphoreGive(fs_mutex);
 }
 
 static void write_log_entry_to_stream(FILE *f, const log_entry_t *entry) {
@@ -543,20 +571,22 @@ static void write_log_entry_to_stream(FILE *f, const log_entry_t *entry) {
     }
 }
 
-static void spiffs_log_task(void *pvParameters) {
+static void littlefs_log_task(void *pvParameters) {
     log_entry_t entry;
     while (1) {
         if (xQueueReceive(log_queue, &entry, portMAX_DELAY) == pdTRUE) {
-            if (xSemaphoreTake(spiffs_mutex, portMAX_DELAY)) {
-                FILE *f = fopen("/spiffs/targets.txt", "a");
+            if (xSemaphoreTake(fs_mutex, portMAX_DELAY)) {
+                FILE *f = fopen(TARGETS_LOG_PATH, "a");
                 if (f != NULL) {
                     write_log_entry_to_stream(f, &entry);
                     while (xQueueReceive(log_queue, &entry, 0) == pdTRUE) {
                         write_log_entry_to_stream(f, &entry);
                     }
+                    fflush(f);
+                    fsync(fileno(f));
                     fclose(f);
                 }
-                xSemaphoreGive(spiffs_mutex);
+                xSemaphoreGive(fs_mutex);
             }
         }
     }
@@ -802,7 +832,7 @@ void alert_task(void *pvParameters) {
             if (buzzer_task_handle) xTaskNotifyGive(buzzer_task_handle);
         }
 
-        // Queue disk writes asynchronously for low-priority spiffs_log_task
+        // Queue disk writes asynchronously for low-priority littlefs_log_task
         if (log_count > 0 && log_queue != NULL) {
             log_entry_t entry;
             entry.gps_valid = local_gps_valid;
@@ -1273,6 +1303,761 @@ void boot_beep(int beeps) {
 }
 
 static TaskHandle_t monitor_print_task_handle = NULL;
+static TaskHandle_t wifi_hop_handle = NULL;
+static TaskHandle_t gps_task_handle = NULL;
+
+static volatile bool provisioning_active = false;
+static volatile bool provisioning_client_connected = false;
+static volatile bool provisioning_exit_requested = false;
+static httpd_handle_t s_httpd = NULL;
+static esp_netif_t *s_ap_netif = NULL;
+
+static void set_oled_status(const char *l1, const char *l2, const char *l3) {
+    if (oled_mutex && xSemaphoreTake(oled_mutex, portMAX_DELAY)) {
+        strlcpy(oled_line1, l1 ? l1 : "", sizeof(oled_line1));
+        strlcpy(oled_line2, l2 ? l2 : "", sizeof(oled_line2));
+        strlcpy(oled_line3, l3 ? l3 : "", sizeof(oled_line3));
+        xSemaphoreGive(oled_mutex);
+    }
+    if (oled_task_handle) xTaskNotifyGive(oled_task_handle);
+}
+
+static void load_default_definitions(void) {
+    int n_ssid = sizeof(default_target_ssids) / sizeof(default_target_ssids[0]);
+    if (n_ssid > MAX_TARGET_SSIDS) n_ssid = MAX_TARGET_SSIDS;
+    for (int i = 0; i < n_ssid; i++) {
+        strlcpy(target_ssids[i], default_target_ssids[i], sizeof(target_ssids[i]));
+    }
+    num_target_ssids = n_ssid;
+
+    int n_ble = sizeof(default_target_ble_names) / sizeof(default_target_ble_names[0]);
+    if (n_ble > MAX_TARGET_BLE_NAMES) n_ble = MAX_TARGET_BLE_NAMES;
+    for (int i = 0; i < n_ble; i++) {
+        strlcpy(target_ble_names[i], default_target_ble_names[i], sizeof(target_ble_names[i]));
+    }
+    num_target_ble_names = n_ble;
+
+    int n_oui = sizeof(default_target_ouis) / sizeof(default_target_ouis[0]);
+    if (n_oui > MAX_TARGET_OUIS) n_oui = MAX_TARGET_OUIS;
+    for (int i = 0; i < n_oui; i++) {
+        memcpy(target_ouis[i].oui, default_target_ouis[i].oui, 3);
+        strlcpy(target_ouis[i].description, default_target_ouis[i].description, sizeof(target_ouis[i].description));
+    }
+    num_target_ouis = n_oui;
+
+    int n_ign = sizeof(default_ignore_names) / sizeof(default_ignore_names[0]);
+    if (n_ign > MAX_IGNORE_NAMES) n_ign = MAX_IGNORE_NAMES;
+    for (int i = 0; i < n_ign; i++) {
+        strlcpy(ignore_names[i], default_ignore_names[i], sizeof(ignore_names[i]));
+    }
+    num_ignore_names = n_ign;
+}
+
+static bool parse_hex_byte(const char *p, uint8_t *out) {
+    uint8_t val = 0;
+    for (int i = 0; i < 2; i++) {
+        char c = p[i];
+        val <<= 4;
+        if (c >= '0' && c <= '9') val |= (uint8_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') val |= (uint8_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') val |= (uint8_t)(c - 'A' + 10);
+        else return false;
+    }
+    *out = val;
+    return true;
+}
+
+static bool parse_oui_line(const char *line, uint8_t oui[3], char *desc, size_t desc_size) {
+    while (*line == ' ' || *line == '\t') line++;
+    int idx = 0;
+    for (int b = 0; b < 3; b++) {
+        if (!parse_hex_byte(&line[idx], &oui[b])) return false;
+        idx += 2;
+        if (b < 2 && (line[idx] == ':' || line[idx] == '-')) idx++;
+    }
+    const char *p = &line[idx];
+    while (*p == ' ' || *p == '\t' || *p == ',' || *p == '|') p++;
+    if (*p == '\0') {
+        strlcpy(desc, "Target OUI", desc_size);
+    } else {
+        strlcpy(desc, p, desc_size);
+    }
+    return true;
+}
+
+typedef enum { SEC_NONE, SEC_SSIDS, SEC_BLE, SEC_OUIS, SEC_IGNORE } def_section_t;
+
+static bool parse_definitions_text(char *buf) {
+    int new_ssids = 0, new_ble = 0, new_ouis = 0, new_ignore = 0;
+    bool saw_section = false;
+    def_section_t sec = SEC_NONE;
+
+    char *saveptr = NULL;
+    char *line = strtok_r(buf, "\n", &saveptr);
+    while (line != NULL) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) {
+            line[--len] = '\0';
+        }
+        if (len == 0 || line[0] == '#') {
+            line = strtok_r(NULL, "\n", &saveptr);
+            continue;
+        }
+        if (strcmp(line, "[ssids]") == 0) { sec = SEC_SSIDS; saw_section = true; }
+        else if (strcmp(line, "[ble]") == 0) { sec = SEC_BLE; saw_section = true; }
+        else if (strcmp(line, "[ouis]") == 0) { sec = SEC_OUIS; saw_section = true; }
+        else if (strcmp(line, "[ignore]") == 0) { sec = SEC_IGNORE; saw_section = true; }
+        else {
+            switch (sec) {
+                case SEC_SSIDS:
+                    if (new_ssids < MAX_TARGET_SSIDS) {
+                        strlcpy(target_ssids[new_ssids++], line, sizeof(target_ssids[0]));
+                    }
+                    break;
+                case SEC_BLE:
+                    if (new_ble < MAX_TARGET_BLE_NAMES) {
+                        strlcpy(target_ble_names[new_ble++], line, sizeof(target_ble_names[0]));
+                    }
+                    break;
+                case SEC_OUIS:
+                    if (new_ouis < MAX_TARGET_OUIS) {
+                        if (parse_oui_line(line, target_ouis[new_ouis].oui, target_ouis[new_ouis].description,
+                                           sizeof(target_ouis[0].description))) {
+                            new_ouis++;
+                        }
+                    }
+                    break;
+                case SEC_IGNORE:
+                    if (new_ignore < MAX_IGNORE_NAMES) {
+                        strlcpy(ignore_names[new_ignore++], line, sizeof(ignore_names[0]));
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+        line = strtok_r(NULL, "\n", &saveptr);
+    }
+
+    if (!saw_section) return false;
+    num_target_ssids = new_ssids;
+    num_target_ble_names = new_ble;
+    num_target_ouis = new_ouis;
+    num_ignore_names = new_ignore;
+    return true;
+}
+
+static bool save_definitions_to_file(void) {
+    bool ok = false;
+    if (fs_mutex) xSemaphoreTake(fs_mutex, portMAX_DELAY);
+    FILE *f = fopen(DEFS_TMP_PATH, "w");
+    if (f != NULL) {
+        fprintf(f, "[ssids]\n");
+        for (int i = 0; i < num_target_ssids; i++) {
+            fprintf(f, "%s\n", target_ssids[i]);
+        }
+        fprintf(f, "[ble]\n");
+        for (int i = 0; i < num_target_ble_names; i++) {
+            fprintf(f, "%s\n", target_ble_names[i]);
+        }
+        fprintf(f, "[ouis]\n");
+        for (int i = 0; i < num_target_ouis; i++) {
+            fprintf(f, "%02X:%02X:%02X,%s\n",
+                    target_ouis[i].oui[0], target_ouis[i].oui[1], target_ouis[i].oui[2],
+                    target_ouis[i].description);
+        }
+        fprintf(f, "[ignore]\n");
+        for (int i = 0; i < num_ignore_names; i++) {
+            fprintf(f, "%s\n", ignore_names[i]);
+        }
+        fflush(f);
+        fsync(fileno(f));
+        fclose(f);
+        if (rename(DEFS_TMP_PATH, DEFS_FILE_PATH) == 0) {
+            ok = true;
+        }
+    }
+    if (fs_mutex) xSemaphoreGive(fs_mutex);
+    return ok;
+}
+
+static const char *DEFS_TAG = "DEFS";
+static const char *PROV_TAG = "PROV";
+
+static void load_definitions_at_boot(void) {
+    bool loaded = false;
+    if (fs_mutex) xSemaphoreTake(fs_mutex, portMAX_DELAY);
+    FILE *f = fopen(DEFS_FILE_PATH, "r");
+    if (f != NULL) {
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (sz > 0 && sz <= 16384) {
+            char *buf = malloc((size_t)sz + 1);
+            if (buf != NULL) {
+                size_t n = fread(buf, 1, (size_t)sz, f);
+                buf[n] = '\0';
+                loaded = parse_definitions_text(buf);
+                free(buf);
+            }
+        }
+        fclose(f);
+    }
+    if (fs_mutex) xSemaphoreGive(fs_mutex);
+
+    if (!loaded) {
+        ESP_LOGW(DEFS_TAG, "No valid %s found; seeding built-in defaults", DEFS_FILE_PATH);
+        load_default_definitions();
+        if (!save_definitions_to_file()) {
+            ESP_LOGE(DEFS_TAG, "Failed to write default definitions to %s", DEFS_FILE_PATH);
+        }
+    } else {
+        ESP_LOGI(DEFS_TAG, "Loaded %s", DEFS_FILE_PATH);
+    }
+    init_target_tables();
+    ESP_LOGI(DEFS_TAG, "Active definitions: %d SSIDs, %d BLE, %d OUIs, %d Ignore",
+             num_target_ssids, num_target_ble_names, num_target_ouis, num_ignore_names);
+}
+
+static esp_err_t root_get_handler(httpd_req_t *req) {
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, PROVISION_HTML, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t send_pattern_section(httpd_req_t *req, const char *header, const char list[][33], int count) {
+    char line[40];
+    esp_err_t res = httpd_resp_sendstr_chunk(req, header);
+    if (res != ESP_OK) return res;
+    for (int i = 0; i < count; i++) {
+        snprintf(line, sizeof(line), "%.32s\n", list[i]);
+        res = httpd_resp_sendstr_chunk(req, line);
+        if (res != ESP_OK) return res;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t api_defs_get_handler(httpd_req_t *req) {
+    httpd_resp_set_type(req, "text/plain");
+    char line[64];
+
+    if (send_pattern_section(req, "[ssids]\n", target_ssids, num_target_ssids) != ESP_OK) return ESP_FAIL;
+    if (send_pattern_section(req, "[ble]\n", target_ble_names, num_target_ble_names) != ESP_OK) return ESP_FAIL;
+
+    if (httpd_resp_sendstr_chunk(req, "[ouis]\n") != ESP_OK) return ESP_FAIL;
+    for (int i = 0; i < num_target_ouis; i++) {
+        snprintf(line, sizeof(line), "%02X:%02X:%02X,%.32s\n",
+                 target_ouis[i].oui[0], target_ouis[i].oui[1], target_ouis[i].oui[2],
+                 target_ouis[i].description);
+        if (httpd_resp_sendstr_chunk(req, line) != ESP_OK) return ESP_FAIL;
+    }
+
+    if (send_pattern_section(req, "[ignore]\n", ignore_names, num_ignore_names) != ESP_OK) return ESP_FAIL;
+    return httpd_resp_sendstr_chunk(req, NULL);
+}
+
+static esp_err_t api_defs_post_handler(httpd_req_t *req) {
+    if (req->content_len <= 0 || req->content_len > 16384) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid payload size");
+        return ESP_FAIL;
+    }
+
+    char *buf = malloc((size_t)req->content_len + 1);
+    if (!buf) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
+        return ESP_FAIL;
+    }
+
+    int received = 0;
+    while (received < req->content_len) {
+        int r = httpd_req_recv(req, buf + received, req->content_len - received);
+        if (r <= 0) {
+            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            free(buf);
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Receive failed");
+            return ESP_FAIL;
+        }
+        received += r;
+    }
+    buf[received] = '\0';
+
+    bool parsed = parse_definitions_text(buf);
+    free(buf);
+
+    if (!parsed) {
+        ESP_LOGW(PROV_TAG, "POST /api/defs rejected: malformed payload");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Malformed definitions payload");
+        return ESP_FAIL;
+    }
+
+    init_target_tables();
+    if (!save_definitions_to_file()) {
+        ESP_LOGE(PROV_TAG, "POST /api/defs failed writing %s", DEFS_FILE_PATH);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to write LittleFS");
+        return ESP_FAIL;
+    }
+
+    char msg[96];
+    snprintf(msg, sizeof(msg), "Saved (%d SSIDs, %d BLE, %d OUIs, %d Ignore)",
+             num_target_ssids, num_target_ble_names, num_target_ouis, num_ignore_names);
+    ESP_LOGI(PROV_TAG, "%s", msg);
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, msg);
+}
+
+static esp_err_t api_reset_post_handler(httpd_req_t *req) {
+    load_default_definitions();
+    init_target_tables();
+    if (!save_definitions_to_file()) {
+        ESP_LOGE(PROV_TAG, "POST /api/reset failed writing defaults");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to write defaults");
+        return ESP_FAIL;
+    }
+    ESP_LOGI(PROV_TAG, "Restored built-in default definitions");
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, "Restored built-in default definitions.");
+}
+
+static esp_err_t send_log_file_response(httpd_req_t *req, bool as_download) {
+    httpd_resp_set_type(req, "text/plain");
+    if (as_download) {
+        httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"targets.txt\"");
+    }
+
+    if (fs_mutex) xSemaphoreTake(fs_mutex, portMAX_DELAY);
+    FILE *f = fopen(TARGETS_LOG_PATH, "r");
+    if (f == NULL) {
+        if (fs_mutex) xSemaphoreGive(fs_mutex);
+        return httpd_resp_sendstr(req, as_download ? "" : "(No targets logged yet)\n");
+    }
+
+    char chunk[512];
+    size_t n;
+    esp_err_t res = ESP_OK;
+    while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        res = httpd_resp_send_chunk(req, chunk, (ssize_t)n);
+        if (res != ESP_OK) break;
+    }
+    fclose(f);
+    if (fs_mutex) xSemaphoreGive(fs_mutex);
+
+    if (res == ESP_OK) {
+        return httpd_resp_send_chunk(req, NULL, 0);
+    }
+    return res;
+}
+
+static esp_err_t api_log_get_handler(httpd_req_t *req) {
+    return send_log_file_response(req, false);
+}
+
+static esp_err_t download_get_handler(httpd_req_t *req) {
+    ESP_LOGI(PROV_TAG, "Downloading %s", TARGETS_LOG_PATH);
+    return send_log_file_response(req, true);
+}
+
+static esp_err_t download_defs_get_handler(httpd_req_t *req) {
+    ESP_LOGI(PROV_TAG, "Downloading %s", DEFS_FILE_PATH);
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"defs.txt\"");
+    return api_defs_get_handler(req);
+}
+
+static esp_err_t download_template_get_handler(httpd_req_t *req) {
+    ESP_LOGI(PROV_TAG, "Downloading defs-template.txt");
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"defs-template.txt\"");
+    return httpd_resp_send(req, DEFS_TEMPLATE_TXT, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t favicon_get_handler(httpd_req_t *req) {
+    httpd_resp_set_status(req, "204 No Content");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+static esp_err_t api_clear_log_post_handler(httpd_req_t *req) {
+    if (fs_mutex) xSemaphoreTake(fs_mutex, portMAX_DELAY);
+    remove(TARGETS_LOG_PATH);
+    if (fs_mutex) xSemaphoreGive(fs_mutex);
+    ESP_LOGI(PROV_TAG, "Cleared %s", TARGETS_LOG_PATH);
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, "Target log cleared.");
+}
+
+static esp_err_t api_exit_post_handler(httpd_req_t *req) {
+    ESP_LOGI(PROV_TAG, "Exit requested via web UI");
+    httpd_resp_set_type(req, "text/plain");
+    esp_err_t res = httpd_resp_sendstr(req, "Exiting provisioning mode...");
+    provisioning_exit_requested = true;
+    return res;
+}
+
+static void wifi_ap_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data) {
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_AP_STACONNECTED) {
+        wifi_event_ap_staconnected_t *ev = (wifi_event_ap_staconnected_t *)event_data;
+        wifi_sta_list_t sta_list;
+        int count = 1;
+        if (esp_wifi_ap_get_sta_list(&sta_list) == ESP_OK) {
+            count = sta_list.num;
+        }
+        provisioning_client_connected = (count > 0);
+        ESP_LOGI(PROV_TAG, "Client connected %02x:%02x:%02x:%02x:%02x:%02x (clients=%d) - timeout paused",
+                 ev->mac[0], ev->mac[1], ev->mac[2], ev->mac[3], ev->mac[4], ev->mac[5], count);
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_AP_STADISCONNECTED) {
+        wifi_event_ap_stadisconnected_t *ev = (wifi_event_ap_stadisconnected_t *)event_data;
+        wifi_sta_list_t sta_list;
+        int count = 0;
+        if (esp_wifi_ap_get_sta_list(&sta_list) == ESP_OK) {
+            count = sta_list.num;
+        }
+        provisioning_client_connected = (count > 0);
+        if (count == 0) {
+            ESP_LOGW(PROV_TAG, "Client disconnected %02x:%02x:%02x:%02x:%02x:%02x (clients=0) - starting %ds timeout",
+                     ev->mac[0], ev->mac[1], ev->mac[2], ev->mac[3], ev->mac[4], ev->mac[5],
+                     PROVISION_TIMEOUT_MS / 1000);
+        } else {
+            ESP_LOGI(PROV_TAG, "Client disconnected %02x:%02x:%02x:%02x:%02x:%02x (clients=%d)",
+                     ev->mac[0], ev->mac[1], ev->mac[2], ev->mac[3], ev->mac[4], ev->mac[5], count);
+        }
+    }
+}
+
+static void start_provisioning_mode(void) {
+    provisioning_active = true;
+    provisioning_client_connected = false;
+    provisioning_exit_requested = false;
+
+    if (wifi_hop_handle != NULL) vTaskSuspend(wifi_hop_handle);
+    if (monitor_print_task_handle != NULL) vTaskSuspend(monitor_print_task_handle);
+    if (gps_task_handle != NULL) vTaskSuspend(gps_task_handle);
+    gpio_set_level(LED_PIN, 1);
+
+    set_oled_status("PROVISIONING 60s", "AP: " PROVISION_AP_SSID, "192.168.4.1");
+
+    esp_wifi_set_promiscuous(false);
+    esp_wifi_stop();
+    ble_gap_disc_cancel();
+
+    if (s_ap_netif == NULL) {
+        s_ap_netif = esp_netif_create_default_wifi_ap();
+    }
+    esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_ap_event_handler, NULL, NULL);
+
+    wifi_config_t ap_cfg = {
+        .ap = {
+            .ssid = PROVISION_AP_SSID,
+            .ssid_len = sizeof(PROVISION_AP_SSID) - 1,
+            .channel = 6,
+            .password = PROVISION_AP_PASS,
+            .max_connection = 4,
+            .authmode = WIFI_AUTH_WPA2_PSK,
+        },
+    };
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    httpd_config_t httpd_cfg = HTTPD_DEFAULT_CONFIG();
+    httpd_cfg.max_uri_handlers = 12;
+    httpd_cfg.stack_size = 6144;
+    if (httpd_start(&s_httpd, &httpd_cfg) == ESP_OK) {
+        static const httpd_uri_t uri_root     = { .uri = "/",             .method = HTTP_GET,  .handler = root_get_handler };
+        static const httpd_uri_t uri_favicon  = { .uri = "/favicon.ico",  .method = HTTP_GET,  .handler = favicon_get_handler };
+        static const httpd_uri_t uri_defs_get = { .uri = "/api/defs",     .method = HTTP_GET,  .handler = api_defs_get_handler };
+        static const httpd_uri_t uri_defs_pst = { .uri = "/api/defs",     .method = HTTP_POST, .handler = api_defs_post_handler };
+        static const httpd_uri_t uri_dl_defs  = { .uri = "/download-defs",    .method = HTTP_GET,  .handler = download_defs_get_handler };
+        static const httpd_uri_t uri_dl_tmpl  = { .uri = "/download-template",.method = HTTP_GET,  .handler = download_template_get_handler };
+        static const httpd_uri_t uri_reset    = { .uri = "/api/reset",        .method = HTTP_POST, .handler = api_reset_post_handler };
+        static const httpd_uri_t uri_log      = { .uri = "/api/log",          .method = HTTP_GET,  .handler = api_log_get_handler };
+        static const httpd_uri_t uri_dl       = { .uri = "/download",         .method = HTTP_GET,  .handler = download_get_handler };
+        static const httpd_uri_t uri_clear    = { .uri = "/api/clear-log",    .method = HTTP_POST, .handler = api_clear_log_post_handler };
+        static const httpd_uri_t uri_exit     = { .uri = "/api/exit",         .method = HTTP_POST, .handler = api_exit_post_handler };
+
+        httpd_register_uri_handler(s_httpd, &uri_root);
+        httpd_register_uri_handler(s_httpd, &uri_favicon);
+        httpd_register_uri_handler(s_httpd, &uri_defs_get);
+        httpd_register_uri_handler(s_httpd, &uri_defs_pst);
+        httpd_register_uri_handler(s_httpd, &uri_dl_defs);
+        httpd_register_uri_handler(s_httpd, &uri_dl_tmpl);
+        httpd_register_uri_handler(s_httpd, &uri_reset);
+        httpd_register_uri_handler(s_httpd, &uri_log);
+        httpd_register_uri_handler(s_httpd, &uri_dl);
+        httpd_register_uri_handler(s_httpd, &uri_clear);
+        httpd_register_uri_handler(s_httpd, &uri_exit);
+    }
+
+    printf("\n--- PROVISIONING MODE ---\n");
+    printf("Wi-Fi SSID: %s | Password: %s\n", PROVISION_AP_SSID, PROVISION_AP_PASS);
+    printf("Web URL:    http://192.168.4.1/\n");
+}
+
+static void exit_provisioning_and_restart(const char *status_line) {
+    ESP_LOGI(PROV_TAG, "Leaving provisioning mode (%s) - restarting to resume scan", status_line);
+    gpio_set_level(LED_PIN, 1);
+    set_oled_status(status_line, "RESUMING...", "");
+    vTaskDelay(pdMS_TO_TICKS(250));
+    if (s_httpd != NULL) {
+        httpd_stop(s_httpd);
+        s_httpd = NULL;
+    }
+    esp_wifi_stop();
+    esp_restart();
+}
+
+static bool poll_boot_button_pressed(void) {
+    if (gpio_get_level(BOOT_BTN_PIN) == 0) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        if (gpio_get_level(BOOT_BTN_PIN) == 0) {
+            while (gpio_get_level(BOOT_BTN_PIN) == 0) {
+                vTaskDelay(pdMS_TO_TICKS(25));
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static void button_provision_task(void *pvParameters) {
+    gpio_config_t btn_cfg = {
+        .pin_bit_mask = (1ULL << BOOT_BTN_PIN),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&btn_cfg);
+
+    while (gpio_get_level(BOOT_BTN_PIN) == 0) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    while (1) {
+        if (poll_boot_button_pressed()) {
+            ESP_LOGI(PROV_TAG, "BOOT button (GPIO%d) pressed - entering provisioning mode", BOOT_BTN_PIN);
+            start_provisioning_mode();
+
+            TickType_t start_tick = xTaskGetTickCount();
+            TickType_t next_blink_tick = start_tick;
+            TickType_t led_off_tick = start_tick;
+            bool led_is_on = false;
+            int last_sec = -1;
+            bool was_connected = false;
+
+            while (1) {
+                TickType_t now = xTaskGetTickCount();
+                if ((int32_t)(now - next_blink_tick) >= 0) {
+                    gpio_set_level(LED_PIN, 0); // LED ON (active-low)
+                    led_off_tick = now + pdMS_TO_TICKS(50);
+                    next_blink_tick = now + pdMS_TO_TICKS(300);
+                    led_is_on = true;
+                } else if (led_is_on && (int32_t)(now - led_off_tick) >= 0) {
+                    gpio_set_level(LED_PIN, 1); // LED OFF
+                    led_is_on = false;
+                }
+
+                if (provisioning_exit_requested) {
+                    exit_provisioning_and_restart("SAVED");
+                }
+                if (poll_boot_button_pressed()) {
+                    ESP_LOGI(PROV_TAG, "BOOT button pressed - exiting provisioning mode");
+                    exit_provisioning_and_restart("EXITING");
+                }
+                bool connected = provisioning_client_connected;
+                if (!connected) {
+                    if (was_connected) {
+                        was_connected = false;
+                        start_tick = now;
+                        last_sec = -1;
+                    }
+                    uint32_t elapsed_ms = (uint32_t)((now - start_tick) * portTICK_PERIOD_MS);
+                    if (elapsed_ms >= PROVISION_TIMEOUT_MS) {
+                        ESP_LOGW(PROV_TAG, "Provisioning timed out after %ds with no client", PROVISION_TIMEOUT_MS / 1000);
+                        exit_provisioning_and_restart("PROV TIMEOUT");
+                    }
+                    int rem_sec = (int)((PROVISION_TIMEOUT_MS - elapsed_ms + 999) / 1000);
+                    if (rem_sec != last_sec) {
+                        last_sec = rem_sec;
+                        char line1[24];
+                        snprintf(line1, sizeof(line1), "PROVISIONING %ds", rem_sec);
+                        set_oled_status(line1, "AP: " PROVISION_AP_SSID, "192.168.4.1");
+                    }
+                } else if (!was_connected) {
+                    was_connected = true;
+                    set_oled_status("PROVISIONING", "AP: " PROVISION_AP_SSID, "192.168.4.1");
+                }
+                vTaskDelay(pdMS_TO_TICKS(25));
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+static bool serial_match_prefix(const char *prefix, uint32_t timeout_ms) {
+    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
+    size_t idx = 0;
+    size_t len = strlen(prefix);
+    while (idx < len) {
+        int ch = fgetc(stdin);
+        if (ch != EOF) {
+            if ((char)ch != prefix[idx]) return false;
+            idx++;
+        } else {
+            if ((int32_t)(xTaskGetTickCount() - deadline) >= 0) return false;
+            vTaskDelay(1);
+        }
+    }
+    return true;
+}
+
+static bool serial_read_line(char *out, size_t out_size, uint32_t timeout_ms) {
+    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
+    size_t idx = 0;
+    while (1) {
+        int ch = fgetc(stdin);
+        if (ch != EOF) {
+            if (ch == '\r') continue;
+            if (ch == '\n') {
+                out[idx] = '\0';
+                return true;
+            }
+            if (idx + 1 < out_size) {
+                out[idx++] = (char)ch;
+            }
+        } else {
+            if ((int32_t)(xTaskGetTickCount() - deadline) >= 0) return false;
+            vTaskDelay(1);
+        }
+    }
+}
+
+static bool serial_wait_marker(const char *marker, uint32_t timeout_ms) {
+    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
+    size_t mlen = strlen(marker);
+    size_t matched = 0;
+    while (matched < mlen) {
+        int ch = fgetc(stdin);
+        if (ch != EOF) {
+            if ((char)ch == marker[matched]) {
+                matched++;
+            } else {
+                matched = ((char)ch == marker[0]) ? 1 : 0;
+            }
+        } else {
+            if ((int32_t)(xTaskGetTickCount() - deadline) >= 0) return false;
+            vTaskDelay(1);
+        }
+    }
+    return true;
+}
+
+static bool serial_read_exact(char *buf, size_t len, uint32_t timeout_ms) {
+    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
+    size_t got = 0;
+    while (got < len) {
+        int ch = fgetc(stdin);
+        if (ch != EOF) {
+            buf[got++] = (char)ch;
+            if ((got & 63) == 0) taskYIELD();
+        } else {
+            if ((int32_t)(xTaskGetTickCount() - deadline) >= 0) return false;
+            vTaskDelay(1);
+        }
+    }
+    return true;
+}
+
+static void handle_serial_defs_upload(void) {
+    if (monitor_print_task_handle != NULL) {
+        vTaskSuspend(monitor_print_task_handle);
+    }
+
+    char hdr[48];
+    if (!serial_read_line(hdr, sizeof(hdr), 1000)) {
+        printf("\nERR Header timeout\n");
+        fflush(stdout);
+        goto resume_out;
+    }
+
+    char *endptr = NULL;
+    unsigned long len = strtoul(hdr, &endptr, 10);
+    unsigned long expected_crc = 0;
+    if (endptr == hdr || *endptr != ' ') {
+        printf("\nERR Bad header\n");
+        fflush(stdout);
+        goto resume_out;
+    }
+    expected_crc = strtoul(endptr + 1, &endptr, 16);
+    if (len == 0 || len > 16384) {
+        printf("\nERR Invalid size %lu\n", len);
+        fflush(stdout);
+        goto resume_out;
+    }
+
+    char *buf = malloc((size_t)len + 1);
+    if (buf == NULL) {
+        printf("\nERR Out of memory\n");
+        fflush(stdout);
+        goto resume_out;
+    }
+
+    printf("\nREADY\n");
+    fflush(stdout);
+
+    if (!serial_wait_marker(">>>\n", 3000) || !serial_read_exact(buf, (size_t)len, 5000)) {
+        free(buf);
+        printf("\nERR Data timeout\n");
+        fflush(stdout);
+        goto resume_out;
+    }
+    buf[len] = '\0';
+
+    uint32_t actual_crc = esp_rom_crc32_le(0, (const uint8_t *)buf, (uint32_t)len);
+    if (actual_crc != (uint32_t)expected_crc) {
+        free(buf);
+        printf("\nERR CRC mismatch (got %08lx expected %08lx)\n",
+               (unsigned long)actual_crc, expected_crc);
+        fflush(stdout);
+        goto resume_out;
+    }
+
+    if (!provisioning_active) {
+        esp_wifi_set_promiscuous(false);
+        ble_gap_disc_cancel();
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    bool parsed = parse_definitions_text(buf);
+    free(buf);
+    if (!parsed) {
+        printf("\nERR Malformed definitions\n");
+        fflush(stdout);
+        if (!provisioning_active) {
+            esp_wifi_set_promiscuous(true);
+            ble_on_sync();
+        }
+        goto resume_out;
+    }
+
+    init_target_tables();
+    if (!save_definitions_to_file()) {
+        printf("\nERR Failed to write LittleFS\n");
+        fflush(stdout);
+        if (!provisioning_active) {
+            esp_wifi_set_promiscuous(true);
+            ble_on_sync();
+        }
+        goto resume_out;
+    }
+
+    printf("\nOK Saved (%d SSIDs, %d BLE, %d OUIs, %d Ignore) - rebooting\n",
+           num_target_ssids, num_target_ble_names, num_target_ouis, num_ignore_names);
+    fflush(stdout);
+    vTaskDelay(pdMS_TO_TICKS(150));
+    esp_restart();
+
+resume_out:
+    if (monitor_print_task_handle != NULL && !provisioning_active) {
+        vTaskResume(monitor_print_task_handle);
+    }
+}
 
 void terminal_monitor_task(void *pvParameters) {
     setvbuf(stdin, NULL, _IONBF, 0);
@@ -1283,8 +2068,12 @@ void terminal_monitor_task(void *pvParameters) {
                 vTaskSuspend(monitor_print_task_handle);
             }
             print_text_log_to_console();
-            if (monitor_print_task_handle != NULL) {
+            if (monitor_print_task_handle != NULL && !provisioning_active) {
                 vTaskResume(monitor_print_task_handle);
+            }
+        } else if (c == 'D') {
+            if (serial_match_prefix("EFS_LOAD ", 200)) {
+                handle_serial_defs_upload();
             }
         }
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -1298,11 +2087,19 @@ void terminal_monitor_task(void *pvParameters) {
 void app_main(void) {
     ESP_ERROR_CHECK(nvs_flash_init());
 
-    esp_vfs_spiffs_conf_t conf = { .base_path = "/spiffs", .partition_label = NULL, .max_files = 5, .format_if_mount_failed = true };
-    esp_vfs_spiffs_register(&conf);
+    esp_vfs_littlefs_conf_t conf = {
+        .base_path = STORAGE_BASE_PATH,
+        .partition_label = "storage",
+        .format_if_mount_failed = true,
+        .dont_mount = false,
+    };
+    esp_err_t fs_err = esp_vfs_littlefs_register(&conf);
+    if (fs_err != ESP_OK) {
+        ESP_LOGE("LITTLEFS", "Failed to mount LittleFS (%s)", esp_err_to_name(fs_err));
+    }
 
     // Clear logged targets on boot
-    //remove("/spiffs/targets.txt");
+    //remove(TARGETS_LOG_PATH);
 
     // print_text_log_to_console();
 
@@ -1312,16 +2109,16 @@ void app_main(void) {
     data_mutex = xSemaphoreCreateMutex();
     gps_mutex = xSemaphoreCreateMutex();
     oled_mutex = xSemaphoreCreateMutex();
-    spiffs_mutex = xSemaphoreCreateMutex();
+    fs_mutex = xSemaphoreCreateMutex();
     log_queue = xQueueCreate(16, sizeof(log_entry_t));
 
-    init_target_tables();
+    load_definitions_at_boot();
     init_oled();
 
     xTaskCreate(oled_task, "oled_task", 2560, NULL, 9, &oled_task_handle);
     xTaskCreate(buzzer_task, "buzzer_task", 1536, NULL, 8, &buzzer_task_handle);
     xTaskCreate(alert_task, "alert_task", 2560, NULL, 10, &alert_task_handle);
-    xTaskCreate(spiffs_log_task, "spiffs_log", 3584, NULL, 2, NULL);
+    xTaskCreate(littlefs_log_task, "littlefs_log", 3584, NULL, 2, NULL);
 
 #ifdef CONFIG_IDF_TARGET_ESP32C6
     // Seeed XIAO ESP32-C6: Route RF to the external U.FL connector
@@ -1355,10 +2152,35 @@ void app_main(void) {
     ble_hs_cfg.sync_cb = ble_on_sync;
     nimble_port_freertos_init(ble_host_task);
 
-    xTaskCreate(gps_task, "gps_task", 3072, NULL, 5, NULL);
-    xTaskCreate(wifi_channel_hopper, "wifi_hop", 1536, NULL, 5, NULL);
+    xTaskCreate(gps_task, "gps_task", 3072, NULL, 5, &gps_task_handle);
+    xTaskCreate(wifi_channel_hopper, "wifi_hop", 1536, NULL, 5, &wifi_hop_handle);
     xTaskCreate(monitor_print_task, "printer", 3072, NULL, 4, &monitor_print_task_handle);
-    xTaskCreate(terminal_monitor_task, "term_mon", 3072, NULL, 4, NULL);
+    xTaskCreate(terminal_monitor_task, "term_mon", 4096, NULL, 4, NULL);
+    xTaskCreate(button_provision_task, "prov_btn", 4096, NULL, 6, NULL);
 
+/*
+    printf("System Tick Rate: %d Hz\n", configTICK_RATE_HZ);
+    printf("Tick Period: %lu ms\n", portTICK_PERIOD_MS);
+    printf("Max Devices: %d \n", MAX_DEVICES);
+*/
+
+/*  # Dont need this, in reality.
+    printf("Checking for GPS hardware...\n");
+    for (int i = 0; i < 3; i++) {
+        if (gps_hardware_detected) break;
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    if (gps_hardware_detected) {
+        printf("--> GPS: FOUND\n");
+    } else {
+        printf("--> GPS: NOT FOUND\n");
+    }
+    if (has_screen) {
+        printf("--> OLED: FOUND\n");
+    } else {
+        printf("--> OLED: NOT FOUND\n");
+    }
+*/
+    // Beep on boot to know it booted
     boot_beep(3);
 }

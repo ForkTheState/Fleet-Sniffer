@@ -1,0 +1,50 @@
+[ssids]
+EMS
+Axon
+[ble]
+AXON
+[ouis]
+00:25:DF,AXON Enterprise
+00:23:BD,Digital Ally
+00:30:44,CradlePoint
+00:E0:1C,CradlePoint
+00:1D:96,WatchGuard Video
+[ignore]
+H2H
+problems
+systems
+not in use
+Public WiFi
+Public-WiFi
+Bus
+CTFCU
+dewlanE
+ALLSystemsGo
+RAI-SIGNAGE
+IKE Free Wifi
+AMRED
+LFwireless
+WHUIS
+WHMICROS
+CO WiFi
+CO WiFi 5G
+ecoATM
+PrePass
+SaleemsFamily
+SprinterWiFi
+IncidentClear
+H&R Block
+Health Team
+Tunnel Hill
+PureTech
+NiFleet
+Penske
+Tesla
+Drivewyze
+CIS-RX
+GoEnergy
+AVIT
+JimmyJohns
+Transit
+Rivian
+MeterTech

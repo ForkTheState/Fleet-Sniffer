@@ -7,3 +7,6 @@ env/
 map/*.txt
 __pycache__/
 *.pyc
+custom_definitions.txt
+dependencies.lock
+managed_components/
