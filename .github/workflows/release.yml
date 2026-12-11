@@ -1,5 +1,6 @@
 name: ESP-IDF Automatic Build on Release
 on:
+  workflow_dispatch:
   push:
     tags:
       - 'v*'
@@ -14,27 +15,33 @@ jobs:
     - uses: actions/checkout@v4
       with:
         submodules: 'recursive'
+        fetch-depth: 0
     - name: Build with ESP-IDF
       uses: espressif/esp-idf-ci-action@v1
       with:
         esp_idf_version: v5.5.5
         target: ${{ matrix.target }}
         path: '.'
-    - name: Merge Binaries
+    - name: Prepare Binaries
       run: |
+        VER=$(git describe --tags --always)
         sudo chown -R $USER:$USER build
         python3 -m venv /tmp/esptool-venv
         /tmp/esptool-venv/bin/pip install esptool
         cd build
-        /tmp/esptool-venv/bin/esptool --chip ${{ matrix.target }} merge-bin -o ${{ matrix.target }}-merged.bin @flash_args
+        /tmp/esptool-venv/bin/esptool --chip ${{ matrix.target }} merge-bin -o "${VER}-${{ matrix.target }}-merged.bin" @flash_args
+        cp FleetSniffer.bin "${VER}-${{ matrix.target }}-ota.bin"
     - name: Upload Intermediary Artifacts
       uses: actions/upload-artifact@v4
       with:
         name: ${{ matrix.target }}-binary
-        path: build/${{ matrix.target }}-merged.bin
+        path: |
+          build/*-${{ matrix.target }}-merged.bin
+          build/*-${{ matrix.target }}-ota.bin
 
   publish-release:
     needs: build
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -47,4 +54,9 @@ jobs:
     - name: Create GitHub Release
       uses: softprops/action-gh-release@v2
       with:
-        files: '*-merged.bin'
+        generate_release_notes: true
+        body: |
+          merged.bin is flashed via USB and will wipe all flash. ota.bin is flashed from the provisioning web page and only updates the app firmware.
+        files: |
+          *-merged.bin
+          *-ota.bin
