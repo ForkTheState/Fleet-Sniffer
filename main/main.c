@@ -34,6 +34,8 @@
 
 // Provisioning Web Server
 #include "esp_http_server.h"
+#include "esp_ota_ops.h"
+#include "esp_app_format.h"
 #include "esp_rom_crc.h"
 #include "provision_html.h"
 
@@ -1309,6 +1311,8 @@ static TaskHandle_t gps_task_handle = NULL;
 static volatile bool provisioning_active = false;
 static volatile bool provisioning_client_connected = false;
 static volatile bool provisioning_exit_requested = false;
+static volatile bool ota_in_progress = false;
+static const char *volatile provisioning_exit_status = "SAVED";
 static httpd_handle_t s_httpd = NULL;
 static esp_netif_t *s_ap_netif = NULL;
 
@@ -1682,10 +1686,121 @@ static esp_err_t api_clear_log_post_handler(httpd_req_t *req) {
     return httpd_resp_sendstr(req, "Target log cleared.");
 }
 
+static esp_err_t api_info_get_handler(httpd_req_t *req) {
+    const esp_app_desc_t *desc = esp_app_get_description();
+    char info[64];
+    snprintf(info, sizeof(info), "%s (%s)", desc->version, CONFIG_IDF_TARGET);
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, info);
+}
+
 static esp_err_t api_exit_post_handler(httpd_req_t *req) {
     ESP_LOGI(PROV_TAG, "Exit requested via web UI");
     httpd_resp_set_type(req, "text/plain");
     esp_err_t res = httpd_resp_sendstr(req, "Exiting provisioning mode...");
+    provisioning_exit_status = "EXITING";
+    provisioning_exit_requested = true;
+    return res;
+}
+
+static esp_err_t api_ota_post_handler(httpd_req_t *req) {
+    const esp_partition_t *update_part = esp_ota_get_next_update_partition(NULL);
+    if (update_part == NULL) {
+        ESP_LOGE(PROV_TAG, "OTA failed: no next OTA partition found");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "No OTA partition available");
+        return ESP_FAIL;
+    }
+    if (req->content_len <= 256 || (uint32_t)req->content_len > update_part->size) {
+        ESP_LOGW(PROV_TAG, "OTA rejected: size=%d max=%lu", req->content_len, (unsigned long)update_part->size);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid firmware image size");
+        return ESP_FAIL;
+    }
+
+    char *buf = malloc(2048);
+    if (buf == NULL) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
+        return ESP_FAIL;
+    }
+
+    esp_ota_handle_t ota_handle = 0;
+    bool ota_started = false;
+    int remaining = req->content_len;
+    int received_total = 0;
+
+    ota_in_progress = true;
+    set_oled_status("OTA UPDATE", "RECEIVING...", "");
+
+    while (remaining > 0) {
+        int to_read = remaining < 2048 ? remaining : 2048;
+        int r = httpd_req_recv(req, buf, (size_t)to_read);
+        if (r <= 0) {
+            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            ESP_LOGE(PROV_TAG, "OTA recv failed at %d/%d", received_total, req->content_len);
+            if (ota_started) esp_ota_abort(ota_handle);
+            ota_in_progress = false;
+            free(buf);
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Receive failed");
+            return ESP_FAIL;
+        }
+
+        if (!ota_started) {
+            if ((uint8_t)buf[0] != ESP_IMAGE_HEADER_MAGIC) {
+                ota_in_progress = false;
+                free(buf);
+                httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid firmware binary (bad magic)");
+                return ESP_FAIL;
+            }
+            esp_err_t err = esp_ota_begin(update_part, OTA_WITH_SEQUENTIAL_WRITES, &ota_handle);
+            if (err != ESP_OK) {
+                ESP_LOGE(PROV_TAG, "esp_ota_begin failed (%s)", esp_err_to_name(err));
+                ota_in_progress = false;
+                free(buf);
+                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to start OTA");
+                return ESP_FAIL;
+            }
+            ota_started = true;
+            ESP_LOGI(PROV_TAG, "OTA writing %d bytes to %s", req->content_len, update_part->label);
+            set_oled_status("OTA UPDATE", "FLASHING...", "");
+        }
+
+        esp_err_t err = esp_ota_write(ota_handle, buf, (size_t)r);
+        if (err != ESP_OK) {
+            ESP_LOGE(PROV_TAG, "esp_ota_write failed (%s)", esp_err_to_name(err));
+            esp_ota_abort(ota_handle);
+            ota_in_progress = false;
+            free(buf);
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Flash write failed");
+            return ESP_FAIL;
+        }
+        remaining -= r;
+        received_total += r;
+    }
+
+    free(buf);
+
+    esp_err_t err = esp_ota_end(ota_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(PROV_TAG, "esp_ota_end failed (%s)", esp_err_to_name(err));
+        ota_in_progress = false;
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Firmware validation failed");
+        return ESP_FAIL;
+    }
+
+    err = esp_ota_set_boot_partition(update_part);
+    if (err != ESP_OK) {
+        ESP_LOGE(PROV_TAG, "esp_ota_set_boot_partition failed (%s)", esp_err_to_name(err));
+        ota_in_progress = false;
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to switch boot partition");
+        return ESP_FAIL;
+    }
+
+    ota_in_progress = false;
+    char msg[80];
+    snprintf(msg, sizeof(msg), "Firmware updated (%d bytes). Rebooting...", received_total);
+    ESP_LOGI(PROV_TAG, "OTA succeeded (%d bytes -> %s) - rebooting", received_total, update_part->label);
+    httpd_resp_set_type(req, "text/plain");
+    esp_err_t res = httpd_resp_sendstr(req, msg);
+    provisioning_exit_status = "OTA UPDATED";
     provisioning_exit_requested = true;
     return res;
 }
@@ -1724,6 +1839,8 @@ static void start_provisioning_mode(void) {
     provisioning_active = true;
     provisioning_client_connected = false;
     provisioning_exit_requested = false;
+    ota_in_progress = false;
+    provisioning_exit_status = "SAVED";
 
     if (wifi_hop_handle != NULL) vTaskSuspend(wifi_hop_handle);
     if (monitor_print_task_handle != NULL) vTaskSuspend(monitor_print_task_handle);
@@ -1763,8 +1880,9 @@ static void start_provisioning_mode(void) {
     ESP_ERROR_CHECK(esp_wifi_start());
 
     httpd_config_t httpd_cfg = HTTPD_DEFAULT_CONFIG();
-    httpd_cfg.max_uri_handlers = 12;
+    httpd_cfg.max_uri_handlers = 16;
     httpd_cfg.stack_size = 6144;
+    httpd_cfg.recv_wait_timeout = 15;
     if (httpd_start(&s_httpd, &httpd_cfg) == ESP_OK) {
         static const httpd_uri_t uri_root     = { .uri = "/",             .method = HTTP_GET,  .handler = root_get_handler };
         static const httpd_uri_t uri_favicon  = { .uri = "/favicon.ico",  .method = HTTP_GET,  .handler = favicon_get_handler };
@@ -1776,7 +1894,9 @@ static void start_provisioning_mode(void) {
         static const httpd_uri_t uri_log      = { .uri = "/api/log",          .method = HTTP_GET,  .handler = api_log_get_handler };
         static const httpd_uri_t uri_dl       = { .uri = "/download",         .method = HTTP_GET,  .handler = download_get_handler };
         static const httpd_uri_t uri_clear    = { .uri = "/api/clear-log",    .method = HTTP_POST, .handler = api_clear_log_post_handler };
+        static const httpd_uri_t uri_info     = { .uri = "/api/info",         .method = HTTP_GET,  .handler = api_info_get_handler };
         static const httpd_uri_t uri_exit     = { .uri = "/api/exit",         .method = HTTP_POST, .handler = api_exit_post_handler };
+        static const httpd_uri_t uri_ota      = { .uri = "/api/ota",          .method = HTTP_POST, .handler = api_ota_post_handler };
 
         httpd_register_uri_handler(s_httpd, &uri_root);
         httpd_register_uri_handler(s_httpd, &uri_favicon);
@@ -1788,7 +1908,9 @@ static void start_provisioning_mode(void) {
         httpd_register_uri_handler(s_httpd, &uri_log);
         httpd_register_uri_handler(s_httpd, &uri_dl);
         httpd_register_uri_handler(s_httpd, &uri_clear);
+        httpd_register_uri_handler(s_httpd, &uri_info);
         httpd_register_uri_handler(s_httpd, &uri_exit);
+        httpd_register_uri_handler(s_httpd, &uri_ota);
     }
 
     printf("\n--- PROVISIONING MODE ---\n");
@@ -1861,13 +1983,13 @@ static void button_provision_task(void *pvParameters) {
                 }
 
                 if (provisioning_exit_requested) {
-                    exit_provisioning_and_restart("SAVED");
+                    exit_provisioning_and_restart(provisioning_exit_status);
                 }
-                if (poll_boot_button_pressed()) {
+                if (!ota_in_progress && poll_boot_button_pressed()) {
                     ESP_LOGI(PROV_TAG, "BOOT button pressed - exiting provisioning mode");
                     exit_provisioning_and_restart("EXITING");
                 }
-                bool connected = provisioning_client_connected;
+                bool connected = provisioning_client_connected || ota_in_progress;
                 if (!connected) {
                     if (was_connected) {
                         was_connected = false;
@@ -2092,6 +2214,7 @@ void terminal_monitor_task(void *pvParameters) {
  * ========================================================================== */
 
 void app_main(void) {
+    esp_ota_mark_app_valid_cancel_rollback();
     ESP_ERROR_CHECK(nvs_flash_init());
 
     esp_vfs_littlefs_conf_t conf = {
