@@ -65,8 +65,8 @@ static SemaphoreHandle_t oled_mutex = NULL;
 static TaskHandle_t oled_task_handle = NULL;
 static TaskHandle_t buzzer_task_handle = NULL;
 
-static char oled_line1[38] = "WAITING FOR";
-static char oled_line2[38] = "TARGET";
+static char oled_line1[38] = "";
+static char oled_line2[38] = "SCANNING";
 static char oled_line3[38] = "";
 
 #ifdef CONFIG_IDF_TARGET_ESP32C5
@@ -436,6 +436,8 @@ static void init_oled(void) {
             0x81, 0xFF, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6, 0xAF
         };
         i2c_master_write_to_device(I2C_MASTER_NUM, OLED_ADDR, init_cmds, sizeof(init_cmds), pdMS_TO_TICKS(100));
+        snprintf(oled_line1, sizeof(oled_line1), "V: %.18s", esp_app_get_description()->version);
+        strlcpy(oled_line2, "SCANNING", sizeof(oled_line2));
         ssd1306_clear();
     }
 }
@@ -455,7 +457,7 @@ void oled_task(void *pvParameters) {
                 strlcpy(l3, oled_line3, sizeof(l3));
                 xSemaphoreGive(oled_mutex);
 
-                if (strcmp(l1, "WAITING FOR") == 0 && gps_hardware_detected) {
+                if (strcmp(l2, "SCANNING") == 0 && gps_hardware_detected) {
                     strlcpy(l3, "GPS Present", sizeof(l3));
                 }
 
