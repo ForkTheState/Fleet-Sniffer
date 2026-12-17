@@ -39,10 +39,14 @@
 #include "esp_rom_crc.h"
 #include "provision_html.h"
 
-#define STORAGE_BASE_PATH "/littlefs"
-#define TARGETS_LOG_PATH  "/littlefs/targets.txt"
-#define DEFS_FILE_PATH    "/littlefs/defs.txt"
-#define DEFS_TMP_PATH     "/littlefs/defs.tmp"
+#define STORAGE_BASE_PATH     "/littlefs"
+#define TARGETS_LOG_PATH      "/littlefs/targets.txt"
+#define DEFS_FILE_PATH        "/littlefs/defs.txt"
+#define DEFS_TMP_PATH         "/littlefs/defs.tmp"
+#define SETTINGS_FILE_PATH    "/littlefs/settings.txt"
+#define SETTINGS_TMP_PATH     "/littlefs/settings.tmp"
+#define DEFAULT_GPS_BLINK_SEC 5
+#define MAX_GPS_BLINK_SEC     60
 
 #define PROVISION_AP_SSID     "FleetSniffer"
 #define PROVISION_AP_PASS     "FleetSniffer"
@@ -285,6 +289,8 @@ static int gps_satellites_tracked = 0;
 static int temp_sats_in_view = 0;
 static bool gps_valid = false;
 static volatile bool gps_hardware_detected = false;
+static volatile int gps_blink_interval_sec = DEFAULT_GPS_BLINK_SEC;
+static volatile bool buzzer_enabled = true;
 
 static SemaphoreHandle_t data_mutex = NULL;
 static SemaphoreHandle_t gps_mutex = NULL;
@@ -722,7 +728,7 @@ void buzzer_task(void *pvParameters) {
 
     while (1) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        gpio_set_level(BUZZER_PIN, 1);
+        if (buzzer_enabled) gpio_set_level(BUZZER_PIN, 1);
         gpio_set_level(LED_PIN, 0);
         vTaskDelay(pdMS_TO_TICKS(150));
         gpio_set_level(BUZZER_PIN, 0);
@@ -1184,6 +1190,8 @@ static void gps_task(void *arg) {
     uint8_t data[128];
     char line[128];
     int line_len = 0;
+    TickType_t last_blink_tick = 0;
+    bool has_blinked = false;
     while (1) {
         int rxBytes = uart_read_bytes(UART_PORT, data, sizeof(data) - 1, pdMS_TO_TICKS(100));
         if (rxBytes > 0 && !gps_hardware_detected) {
@@ -1244,9 +1252,17 @@ static void gps_task(void *arg) {
                         snprintf(gps_lat_str, sizeof(gps_lat_str), "%.5f", lat);
                         snprintf(gps_lon_str, sizeof(gps_lon_str), "%.5f", lon);
                         xSemaphoreGive(gps_mutex);
-                        gpio_set_level(LED_PIN, 0); // Blink LED on GPS lock
-                        vTaskDelay(pdMS_TO_TICKS(50));
-                        gpio_set_level(LED_PIN, 1);
+                        int interval_sec = gps_blink_interval_sec;
+                        if (interval_sec > 0) {
+                            TickType_t now = xTaskGetTickCount();
+                            if (!has_blinked || (now - last_blink_tick) >= pdMS_TO_TICKS((uint32_t)interval_sec * 1000)) {
+                                gpio_set_level(LED_PIN, 0); // Blink LED on GPS lock
+                                vTaskDelay(pdMS_TO_TICKS(50));
+                                gpio_set_level(LED_PIN, 1);
+                                last_blink_tick = now;
+                                has_blinked = true;
+                            }
+                        }
                     } else {
                         xSemaphoreTake(gps_mutex, portMAX_DELAY);
                         gps_valid = false;
@@ -1296,8 +1312,9 @@ static void gps_task(void *arg) {
 void boot_beep(int beeps) {
     gpio_set_direction(BUZZER_PIN, GPIO_MODE_OUTPUT);
     gpio_set_direction(LED_PIN, GPIO_MODE_OUTPUT);
+    gpio_set_level(BUZZER_PIN, 0);
     for (int i = 0; i < beeps; i++) {
-        gpio_set_level(BUZZER_PIN, 1);
+        if (buzzer_enabled) gpio_set_level(BUZZER_PIN, 1);
         gpio_set_level(LED_PIN, 0);
         vTaskDelay(pdMS_TO_TICKS(150));
         gpio_set_level(BUZZER_PIN, 0);
@@ -1525,6 +1542,84 @@ static void load_definitions_at_boot(void) {
              num_target_ssids, num_target_ble_names, num_target_ouis, num_ignore_names);
 }
 
+static bool parse_int_range(const char *p, int min_val, int max_val, int *out_val) {
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return false;
+    char *endptr = NULL;
+    long val = strtol(p, &endptr, 10);
+    while (*endptr == ' ' || *endptr == '\t' || *endptr == '\r' || *endptr == '\n') endptr++;
+    if (*endptr != '\0' || val < min_val || val > max_val) return false;
+    *out_val = (int)val;
+    return true;
+}
+
+static bool parse_settings_text(char *buf, int *gps_blink_io, bool *buzzer_io) {
+    bool saw_any = false;
+    char *saveptr = NULL;
+    char *line = strtok_r(buf, "\n", &saveptr);
+    while (line != NULL) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+        if (*p != '\0' && *p != '#') {
+            int val = 0;
+            if (strncmp(p, "gps_blink=", 10) == 0) {
+                if (!parse_int_range(p + 10, 0, MAX_GPS_BLINK_SEC, &val)) return false;
+                *gps_blink_io = val;
+                saw_any = true;
+            } else if (strncmp(p, "buzzer=", 7) == 0) {
+                if (!parse_int_range(p + 7, 0, 1, &val)) return false;
+                *buzzer_io = (val != 0);
+                saw_any = true;
+            } else if (parse_int_range(p, 0, MAX_GPS_BLINK_SEC, &val)) {
+                *gps_blink_io = val;
+                saw_any = true;
+            } else {
+                return false;
+            }
+        }
+        line = strtok_r(NULL, "\n", &saveptr);
+    }
+    return saw_any;
+}
+
+static bool save_settings_to_file(void) {
+    bool ok = false;
+    if (fs_mutex) xSemaphoreTake(fs_mutex, portMAX_DELAY);
+    FILE *f = fopen(SETTINGS_TMP_PATH, "w");
+    if (f != NULL) {
+        fprintf(f, "gps_blink=%d\nbuzzer=%d\n",
+                gps_blink_interval_sec, buzzer_enabled ? 1 : 0);
+        fflush(f);
+        fsync(fileno(f));
+        fclose(f);
+        if (rename(SETTINGS_TMP_PATH, SETTINGS_FILE_PATH) == 0) {
+            ok = true;
+        }
+    }
+    if (fs_mutex) xSemaphoreGive(fs_mutex);
+    return ok;
+}
+
+static void load_settings_at_boot(void) {
+    int loaded_blink = DEFAULT_GPS_BLINK_SEC;
+    bool loaded_buzzer = true;
+    if (fs_mutex) xSemaphoreTake(fs_mutex, portMAX_DELAY);
+    FILE *f = fopen(SETTINGS_FILE_PATH, "r");
+    if (f != NULL) {
+        char buf[128];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        buf[n] = '\0';
+        fclose(f);
+        parse_settings_text(buf, &loaded_blink, &loaded_buzzer);
+    }
+    if (fs_mutex) xSemaphoreGive(fs_mutex);
+    gps_blink_interval_sec = loaded_blink;
+    buzzer_enabled = loaded_buzzer;
+    ESP_LOGI(DEFS_TAG, "Indicators: GPS blink=%d sec%s, Buzzer=%s",
+             gps_blink_interval_sec, gps_blink_interval_sec == 0 ? " (off)" : "",
+             buzzer_enabled ? "On" : "Off");
+}
+
 static esp_err_t root_get_handler(httpd_req_t *req) {
     httpd_resp_set_type(req, "text/html");
     return httpd_resp_send(req, PROVISION_HTML, HTTPD_RESP_USE_STRLEN);
@@ -1694,6 +1789,60 @@ static esp_err_t api_info_get_handler(httpd_req_t *req) {
     snprintf(info, sizeof(info), "%s (%s)", desc->version, CONFIG_IDF_TARGET);
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_sendstr(req, info);
+}
+
+static esp_err_t api_settings_get_handler(httpd_req_t *req) {
+    char resp[48];
+    snprintf(resp, sizeof(resp), "gps_blink=%d\nbuzzer=%d\n",
+             gps_blink_interval_sec, buzzer_enabled ? 1 : 0);
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, resp);
+}
+
+static esp_err_t api_settings_post_handler(httpd_req_t *req) {
+    if (req->content_len <= 0 || req->content_len > 128) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid settings payload");
+        return ESP_FAIL;
+    }
+
+    char buf[129];
+    int received = 0;
+    while (received < req->content_len) {
+        int r = httpd_req_recv(req, buf + received, req->content_len - received);
+        if (r <= 0) {
+            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Receive failed");
+            return ESP_FAIL;
+        }
+        received += r;
+    }
+    buf[received] = '\0';
+
+    int new_blink = gps_blink_interval_sec;
+    bool new_buzzer = buzzer_enabled;
+    if (!parse_settings_text(buf, &new_blink, &new_buzzer)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "GPS blink must be 0-60s and buzzer 0 or 1");
+        return ESP_FAIL;
+    }
+
+    gps_blink_interval_sec = new_blink;
+    buzzer_enabled = new_buzzer;
+    if (!save_settings_to_file()) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to write LittleFS");
+        return ESP_FAIL;
+    }
+
+    char msg[80];
+    if (new_blink == 0) {
+        snprintf(msg, sizeof(msg), "Saved indicators (GPS blink: Off, Buzzer: %s).",
+                 new_buzzer ? "On" : "Off");
+    } else {
+        snprintf(msg, sizeof(msg), "Saved indicators (GPS blink: %ds, Buzzer: %s).",
+                 new_blink, new_buzzer ? "On" : "Off");
+    }
+    ESP_LOGI(PROV_TAG, "%s", msg);
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, msg);
 }
 
 static esp_err_t api_exit_post_handler(httpd_req_t *req) {
@@ -1897,6 +2046,8 @@ static void start_provisioning_mode(void) {
         static const httpd_uri_t uri_dl       = { .uri = "/download",         .method = HTTP_GET,  .handler = download_get_handler };
         static const httpd_uri_t uri_clear    = { .uri = "/api/clear-log",    .method = HTTP_POST, .handler = api_clear_log_post_handler };
         static const httpd_uri_t uri_info     = { .uri = "/api/info",         .method = HTTP_GET,  .handler = api_info_get_handler };
+        static const httpd_uri_t uri_cfg_get  = { .uri = "/api/settings",     .method = HTTP_GET,  .handler = api_settings_get_handler };
+        static const httpd_uri_t uri_cfg_pst  = { .uri = "/api/settings",     .method = HTTP_POST, .handler = api_settings_post_handler };
         static const httpd_uri_t uri_exit     = { .uri = "/api/exit",         .method = HTTP_POST, .handler = api_exit_post_handler };
         static const httpd_uri_t uri_ota      = { .uri = "/api/ota",          .method = HTTP_POST, .handler = api_ota_post_handler };
 
@@ -1911,6 +2062,8 @@ static void start_provisioning_mode(void) {
         httpd_register_uri_handler(s_httpd, &uri_dl);
         httpd_register_uri_handler(s_httpd, &uri_clear);
         httpd_register_uri_handler(s_httpd, &uri_info);
+        httpd_register_uri_handler(s_httpd, &uri_cfg_get);
+        httpd_register_uri_handler(s_httpd, &uri_cfg_pst);
         httpd_register_uri_handler(s_httpd, &uri_exit);
         httpd_register_uri_handler(s_httpd, &uri_ota);
     }
@@ -2245,6 +2398,7 @@ void app_main(void) {
     log_queue = xQueueCreate(16, sizeof(log_entry_t));
 
     load_definitions_at_boot();
+    load_settings_at_boot();
     init_oled();
 
     xTaskCreate(oled_task, "oled_task", 2560, NULL, 9, &oled_task_handle);
