@@ -291,6 +291,8 @@ static bool gps_valid = false;
 static volatile bool gps_hardware_detected = false;
 static volatile int gps_blink_interval_sec = DEFAULT_GPS_BLINK_SEC;
 static volatile bool buzzer_enabled = true;
+static volatile bool screen_flip = false;
+static volatile bool oled_orientation_dirty = false;
 
 static SemaphoreHandle_t data_mutex = NULL;
 static SemaphoreHandle_t gps_mutex = NULL;
@@ -435,10 +437,13 @@ static void init_oled(void) {
 
     if (ret == ESP_OK) {
         has_screen = true;
-        static const uint8_t init_cmds[] = {
+        uint8_t init_cmds[] = {
             0x00,
             0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40,
-            0x8D, 0x14, 0x20, 0x02, 0xA1, 0xC8, 0xDA, 0x12,
+            0x8D, 0x14, 0x20, 0x02,
+            (uint8_t)(screen_flip ? 0xA0 : 0xA1),
+            (uint8_t)(screen_flip ? 0xC0 : 0xC8),
+            0xDA, 0x12,
             0x81, 0xFF, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6, 0xAF
         };
         i2c_master_write_to_device(I2C_MASTER_NUM, OLED_ADDR, init_cmds, sizeof(init_cmds), pdMS_TO_TICKS(100));
@@ -457,6 +462,17 @@ void oled_task(void *pvParameters) {
 
     while (1) {
         if (has_screen) {
+            if (oled_orientation_dirty) {
+                oled_orientation_dirty = false;
+                uint8_t rot_cmds[3] = {
+                    0x00,
+                    (uint8_t)(screen_flip ? 0xA0 : 0xA1),
+                    (uint8_t)(screen_flip ? 0xC0 : 0xC8)
+                };
+                i2c_master_write_to_device(I2C_MASTER_NUM, OLED_ADDR, rot_cmds, sizeof(rot_cmds), pdMS_TO_TICKS(100));
+                ssd1306_clear();
+                first_draw = true;
+            }
             if (xSemaphoreTake(oled_mutex, portMAX_DELAY)) {
                 strlcpy(l1, oled_line1, sizeof(l1));
                 strlcpy(l2, oled_line2, sizeof(l2));
@@ -1553,7 +1569,7 @@ static bool parse_int_range(const char *p, int min_val, int max_val, int *out_va
     return true;
 }
 
-static bool parse_settings_text(char *buf, int *gps_blink_io, bool *buzzer_io) {
+static bool parse_settings_text(char *buf, int *gps_blink_io, bool *buzzer_io, bool *flip_io) {
     bool saw_any = false;
     char *saveptr = NULL;
     char *line = strtok_r(buf, "\n", &saveptr);
@@ -1569,6 +1585,10 @@ static bool parse_settings_text(char *buf, int *gps_blink_io, bool *buzzer_io) {
             } else if (strncmp(p, "buzzer=", 7) == 0) {
                 if (!parse_int_range(p + 7, 0, 1, &val)) return false;
                 *buzzer_io = (val != 0);
+                saw_any = true;
+            } else if (strncmp(p, "flip=", 5) == 0) {
+                if (!parse_int_range(p + 5, 0, 1, &val)) return false;
+                *flip_io = (val != 0);
                 saw_any = true;
             } else if (parse_int_range(p, 0, MAX_GPS_BLINK_SEC, &val)) {
                 *gps_blink_io = val;
@@ -1587,8 +1607,8 @@ static bool save_settings_to_file(void) {
     if (fs_mutex) xSemaphoreTake(fs_mutex, portMAX_DELAY);
     FILE *f = fopen(SETTINGS_TMP_PATH, "w");
     if (f != NULL) {
-        fprintf(f, "gps_blink=%d\nbuzzer=%d\n",
-                gps_blink_interval_sec, buzzer_enabled ? 1 : 0);
+        fprintf(f, "gps_blink=%d\nbuzzer=%d\nflip=%d\n",
+                gps_blink_interval_sec, buzzer_enabled ? 1 : 0, screen_flip ? 1 : 0);
         fflush(f);
         fsync(fileno(f));
         fclose(f);
@@ -1603,6 +1623,7 @@ static bool save_settings_to_file(void) {
 static void load_settings_at_boot(void) {
     int loaded_blink = DEFAULT_GPS_BLINK_SEC;
     bool loaded_buzzer = true;
+    bool loaded_flip = false;
     if (fs_mutex) xSemaphoreTake(fs_mutex, portMAX_DELAY);
     FILE *f = fopen(SETTINGS_FILE_PATH, "r");
     if (f != NULL) {
@@ -1610,14 +1631,15 @@ static void load_settings_at_boot(void) {
         size_t n = fread(buf, 1, sizeof(buf) - 1, f);
         buf[n] = '\0';
         fclose(f);
-        parse_settings_text(buf, &loaded_blink, &loaded_buzzer);
+        parse_settings_text(buf, &loaded_blink, &loaded_buzzer, &loaded_flip);
     }
     if (fs_mutex) xSemaphoreGive(fs_mutex);
     gps_blink_interval_sec = loaded_blink;
     buzzer_enabled = loaded_buzzer;
-    ESP_LOGI(DEFS_TAG, "Indicators: GPS blink=%d sec%s, Buzzer=%s",
+    screen_flip = loaded_flip;
+    ESP_LOGI(DEFS_TAG, "Indicators: GPS blink=%d sec%s, Buzzer=%s, Flip=%s",
              gps_blink_interval_sec, gps_blink_interval_sec == 0 ? " (off)" : "",
-             buzzer_enabled ? "On" : "Off");
+             buzzer_enabled ? "On" : "Off", screen_flip ? "180" : "0");
 }
 
 static esp_err_t root_get_handler(httpd_req_t *req) {
@@ -1792,9 +1814,9 @@ static esp_err_t api_info_get_handler(httpd_req_t *req) {
 }
 
 static esp_err_t api_settings_get_handler(httpd_req_t *req) {
-    char resp[48];
-    snprintf(resp, sizeof(resp), "gps_blink=%d\nbuzzer=%d\n",
-             gps_blink_interval_sec, buzzer_enabled ? 1 : 0);
+    char resp[64];
+    snprintf(resp, sizeof(resp), "gps_blink=%d\nbuzzer=%d\nflip=%d\n",
+             gps_blink_interval_sec, buzzer_enabled ? 1 : 0, screen_flip ? 1 : 0);
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_sendstr(req, resp);
 }
@@ -1820,25 +1842,32 @@ static esp_err_t api_settings_post_handler(httpd_req_t *req) {
 
     int new_blink = gps_blink_interval_sec;
     bool new_buzzer = buzzer_enabled;
-    if (!parse_settings_text(buf, &new_blink, &new_buzzer)) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "GPS blink must be 0-60s and buzzer 0 or 1");
+    bool new_flip = screen_flip;
+    if (!parse_settings_text(buf, &new_blink, &new_buzzer, &new_flip)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid indicators payload");
         return ESP_FAIL;
     }
 
+    bool flip_changed = (new_flip != screen_flip);
     gps_blink_interval_sec = new_blink;
     buzzer_enabled = new_buzzer;
+    screen_flip = new_flip;
     if (!save_settings_to_file()) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to write LittleFS");
         return ESP_FAIL;
     }
+    if (flip_changed) {
+        oled_orientation_dirty = true;
+        if (oled_task_handle) xTaskNotifyGive(oled_task_handle);
+    }
 
-    char msg[80];
+    char msg[96];
     if (new_blink == 0) {
-        snprintf(msg, sizeof(msg), "Saved indicators (GPS blink: Off, Buzzer: %s).",
-                 new_buzzer ? "On" : "Off");
+        snprintf(msg, sizeof(msg), "Saved indicators (GPS blink: Off, Buzzer: %s, Flip: %s).",
+                 new_buzzer ? "On" : "Off", new_flip ? "180" : "0");
     } else {
-        snprintf(msg, sizeof(msg), "Saved indicators (GPS blink: %ds, Buzzer: %s).",
-                 new_blink, new_buzzer ? "On" : "Off");
+        snprintf(msg, sizeof(msg), "Saved indicators (GPS blink: %ds, Buzzer: %s, Flip: %s).",
+                 new_blink, new_buzzer ? "On" : "Off", new_flip ? "180" : "0");
     }
     ESP_LOGI(PROV_TAG, "%s", msg);
     httpd_resp_set_type(req, "text/plain");
