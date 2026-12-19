@@ -27,6 +27,7 @@ static const char PROVISION_HTML[] =
 "</style></head><body><div class='wrap'>"
 "<h1>FleetSniffer</h1>"
 "<p class='sub' id='fwSub'>Provisioning Mode &bull; Definitions stored in LittleFS</p>"
+"<p class='sub' style='margin-top:-10px'>For file uploads/downloads on phones: tap <b>&#8942; &rarr; Use network as is</b> (Android) or <b>Cancel &rarr; Use Without Internet</b> (iOS), then open <b>http://192.168.4.1</b> in your browser.</p>"
 "<div class='card'>"
 "<label>Target SSIDs <span class='hint'>One substring per line (case-insensitive)</span></label>"
 "<textarea id='ssids'></textarea>"

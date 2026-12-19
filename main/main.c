@@ -37,6 +37,8 @@
 #include "esp_ota_ops.h"
 #include "esp_app_format.h"
 #include "esp_rom_crc.h"
+#include "lwip/sockets.h"
+#include <errno.h>
 #include "provision_html.h"
 
 #define STORAGE_BASE_PATH     "/littlefs"
@@ -1348,8 +1350,107 @@ static volatile bool provisioning_client_connected = false;
 static volatile bool provisioning_exit_requested = false;
 static volatile bool ota_in_progress = false;
 static const char *volatile provisioning_exit_status = "SAVED";
+static const char *PROV_TAG = "PROV";
 static httpd_handle_t s_httpd = NULL;
 static esp_netif_t *s_ap_netif = NULL;
+static int s_dns_sock = -1;
+static TaskHandle_t s_dns_task_handle = NULL;
+
+static esp_err_t send_captive_redirect(httpd_req_t *req) {
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_send(req, NULL, 0);
+    return ESP_OK;
+}
+
+static esp_err_t captive_redirect_handler(httpd_req_t *req) {
+    return send_captive_redirect(req);
+}
+
+static esp_err_t captive_404_handler(httpd_req_t *req, httpd_err_code_t err) {
+    (void)err;
+    return send_captive_redirect(req);
+}
+
+static void dns_captive_portal_task(void *pvParameters) {
+    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    if (sock < 0) {
+        ESP_LOGE(PROV_TAG, "Failed to create DNS socket: errno %d", errno);
+        s_dns_task_handle = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    struct sockaddr_in server_addr = {
+        .sin_family = AF_INET,
+        .sin_port = htons(53),
+        .sin_addr.s_addr = htonl(INADDR_ANY),
+    };
+    if (bind(sock, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
+        ESP_LOGE(PROV_TAG, "Failed to bind DNS socket on port 53: errno %d", errno);
+        close(sock);
+        s_dns_task_handle = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    s_dns_sock = sock;
+    ESP_LOGI(PROV_TAG, "DNS Captive Portal Server active on UDP port 53");
+
+    uint8_t rx[512];
+    uint8_t tx[512];
+    while (provisioning_active) {
+        struct sockaddr_in client_addr;
+        socklen_t addr_len = sizeof(client_addr);
+        int len = recvfrom(sock, rx, sizeof(rx), 0, (struct sockaddr *)&client_addr, &addr_len);
+        if (len < 12) {
+            if (len < 0 && errno != EAGAIN && errno != EWOULDBLOCK) break;
+            continue;
+        }
+        // Standard DNS query check
+        if ((rx[2] & 0xFA) != 0) continue;
+
+        int q_pos = 12;
+        bool valid_qname = true;
+        while (q_pos < len && rx[q_pos] != 0) {
+            uint8_t lbl_len = rx[q_pos];
+            if (lbl_len > 63 || q_pos + 1 + lbl_len >= len) {
+                valid_qname = false;
+                break;
+            }
+            q_pos += 1 + lbl_len;
+        }
+        if (!valid_qname) continue;
+        q_pos += 5; // terminating 0 + QTYPE (2) + QCLASS (2)
+        if (q_pos > len || q_pos + 16 > (int)sizeof(tx)) continue;
+
+        memcpy(tx, rx, q_pos);
+        tx[2] = 0x81; // Response flags
+        tx[3] = 0x80;
+        tx[6] = 0x00; tx[7] = 0x01; // ANCOUNT = 1
+        tx[8] = 0x00; tx[9] = 0x00;
+        tx[10] = 0x00; tx[11] = 0x00;
+
+        int ans_pos = q_pos;
+        tx[ans_pos++] = 0xC0; // Name pointer
+        tx[ans_pos++] = 0x0C; // Points to offset 12
+        tx[ans_pos++] = 0x00; tx[ans_pos++] = 0x01; // Type A
+        tx[ans_pos++] = 0x00; tx[ans_pos++] = 0x01; // Class IN
+        tx[ans_pos++] = 0x00; tx[ans_pos++] = 0x00; // TTL: 60s
+        tx[ans_pos++] = 0x00; tx[ans_pos++] = 0x3C;
+        tx[ans_pos++] = 0x00; tx[ans_pos++] = 0x04; // Length 4
+        tx[ans_pos++] = 192; tx[ans_pos++] = 168; tx[ans_pos++] = 4; tx[ans_pos++] = 1; // 192.168.4.1
+
+        sendto(sock, tx, ans_pos, 0, (struct sockaddr *)&client_addr, addr_len);
+    }
+
+    int s = s_dns_sock;
+    s_dns_sock = -1;
+    if (s >= 0) close(s);
+    s_dns_task_handle = NULL;
+    vTaskDelete(NULL);
+}
 
 static void set_oled_status(const char *l1, const char *l2, const char *l3) {
     if (oled_mutex && xSemaphoreTake(oled_mutex, portMAX_DELAY)) {
@@ -1521,7 +1622,6 @@ static bool save_definitions_to_file(void) {
 }
 
 static const char *DEFS_TAG = "DEFS";
-static const char *PROV_TAG = "PROV";
 
 static void load_definitions_at_boot(void) {
     bool loaded = false;
@@ -2060,7 +2160,9 @@ static void start_provisioning_mode(void) {
     ESP_ERROR_CHECK(esp_wifi_start());
 
     httpd_config_t httpd_cfg = HTTPD_DEFAULT_CONFIG();
-    httpd_cfg.max_uri_handlers = 16;
+    httpd_cfg.max_uri_handlers = 24;
+    httpd_cfg.max_open_sockets = 6;
+    httpd_cfg.lru_purge_enable = true;
     httpd_cfg.stack_size = 6144;
     httpd_cfg.recv_wait_timeout = 15;
     if (httpd_start(&s_httpd, &httpd_cfg) == ESP_OK) {
@@ -2079,6 +2181,13 @@ static void start_provisioning_mode(void) {
         static const httpd_uri_t uri_cfg_pst  = { .uri = "/api/settings",     .method = HTTP_POST, .handler = api_settings_post_handler };
         static const httpd_uri_t uri_exit     = { .uri = "/api/exit",         .method = HTTP_POST, .handler = api_exit_post_handler };
         static const httpd_uri_t uri_ota      = { .uri = "/api/ota",          .method = HTTP_POST, .handler = api_ota_post_handler };
+        static const httpd_uri_t uri_gen204   = { .uri = "/generate_204",       .method = HTTP_GET,  .handler = captive_redirect_handler };
+        static const httpd_uri_t uri_gen204_b = { .uri = "/gen_204",            .method = HTTP_GET,  .handler = captive_redirect_handler };
+        static const httpd_uri_t uri_hotspot  = { .uri = "/hotspot-detect.html", .method = HTTP_GET, .handler = captive_redirect_handler };
+        static const httpd_uri_t uri_apple    = { .uri = "/library/test/success.html", .method = HTTP_GET, .handler = captive_redirect_handler };
+        static const httpd_uri_t uri_canon    = { .uri = "/canonical.html",     .method = HTTP_GET,  .handler = captive_redirect_handler };
+        static const httpd_uri_t uri_connect  = { .uri = "/connecttest.txt",    .method = HTTP_GET,  .handler = captive_redirect_handler };
+        static const httpd_uri_t uri_ncsi     = { .uri = "/ncsi.txt",           .method = HTTP_GET,  .handler = captive_redirect_handler };
 
         httpd_register_uri_handler(s_httpd, &uri_root);
         httpd_register_uri_handler(s_httpd, &uri_favicon);
@@ -2095,6 +2204,18 @@ static void start_provisioning_mode(void) {
         httpd_register_uri_handler(s_httpd, &uri_cfg_pst);
         httpd_register_uri_handler(s_httpd, &uri_exit);
         httpd_register_uri_handler(s_httpd, &uri_ota);
+        httpd_register_uri_handler(s_httpd, &uri_gen204);
+        httpd_register_uri_handler(s_httpd, &uri_gen204_b);
+        httpd_register_uri_handler(s_httpd, &uri_hotspot);
+        httpd_register_uri_handler(s_httpd, &uri_apple);
+        httpd_register_uri_handler(s_httpd, &uri_canon);
+        httpd_register_uri_handler(s_httpd, &uri_connect);
+        httpd_register_uri_handler(s_httpd, &uri_ncsi);
+        httpd_register_err_handler(s_httpd, HTTPD_404_NOT_FOUND, captive_404_handler);
+    }
+
+    if (s_dns_task_handle == NULL) {
+        xTaskCreate(dns_captive_portal_task, "dns_task", 3072, NULL, 5, &s_dns_task_handle);
     }
 
     printf("\n--- PROVISIONING MODE ---\n");
@@ -2104,6 +2225,10 @@ static void start_provisioning_mode(void) {
 
 static void exit_provisioning_and_restart(const char *status_line) {
     ESP_LOGI(PROV_TAG, "Leaving provisioning mode (%s) - restarting to resume scan", status_line);
+    provisioning_active = false;
+    int s = s_dns_sock;
+    s_dns_sock = -1;
+    if (s >= 0) close(s);
     gpio_set_level(LED_PIN, 1);
     set_oled_status(status_line, "RESUMING...", "");
     vTaskDelay(pdMS_TO_TICKS(250));
