@@ -79,7 +79,7 @@ static const char PROVISION_HTML[] =
 "<pre id='log'>Click Refresh Log to view saved hits.</pre>"
 "</div>"
 "<div class='card' style='margin-top:16px'>"
-"<label>Firmware Update (OTA) <span class='hint' id='otaVer'>Upload compiled .bin (build/FleetSniffer.bin)</span></label>"
+"<label>Firmware Update (OTA) <span class='hint' id='otaVer'>Upload compiled .bin (build/Fleet-Sniffer.bin)</span></label>"
 "<div class='row'>"
 "<input type='file' id='otaFile' accept='.bin,application/octet-stream'>"
 "<button class='warn' id='otaBtn' onclick='uploadOta()'>Upload &amp; Flash Firmware</button>"
